@@ -1,3 +1,5 @@
+#include <inttypes.h>
+
 #include "ads1299.h"
 #include "ads1299_defs.h"
 #include "esp_check.h"
@@ -20,6 +22,7 @@
 #define RESET_PIN GPIO_NUM_13
 #define MOSI_PIN GPIO_NUM_14
 #define CS2_PIN GPIO_NUM_21
+#define ANPWREN_PIN GPIO_NUM_6
 
 
 static const char *TAG = "ADS1299";
@@ -27,21 +30,54 @@ static const char *TAG = "ADS1299";
 
 void on_chunk(const ads1299_chunk_t *chunk, void *ctx)
 {
-    ESP_LOGI(TAG, "Received chunk with %zu samples between %lld and %lld whilst having dropped %d and overflown %d", chunk->n_samples, chunk->first_timestamp_us, chunk->last_timestamp_us, chunk->dropped_count, chunk->overflow_count);
+    // Defensive check to avoid null pointer dereferencing
+    if (!chunk || !chunk->samples || chunk->n_samples == 0) {
+        return;
+    }
+
+    // 1. Correctly log chunk metadata using 64-bit specifiers for timestamps
+    ESP_LOGI(TAG, "Chunk: %zu samples | Time: %" PRId64 " to %" PRId64 " us | Dropped: %" PRId64,
+             chunk->n_samples,
+             chunk->first_timestamp_us,
+             chunk->last_timestamp_us,
+             chunk->dropped_count);
+
+    // 2. FIXED: Print multiple channels from the FIRST sample (index 0) of this chunk.
+    // Explicitly use %"PRId32" to match the int32_t channel array precisely.
+    ESP_LOGI(TAG, "Sample[0] Data -> CH1: %" PRId32 " | CH2: %" PRId32 " | CH3: %" PRId32 " | CH4: %" PRId32,
+             chunk->samples[0].channels[0],
+             chunk->samples[0].channels[1],
+             chunk->samples[0].channels[2],
+             chunk->samples[0].channels[3]);
 }
 
 
 // 1. Define a clean, high-precision timer callback
-static void emulated_drdy_timer_callback(void* arg)
-{
-    // High-precision pulse emulation matching real hardware behavior
-    gpio_set_level(DRDY_PIN, 0);
-    esp_rom_delay_us(10);
-    gpio_set_level(DRDY_PIN, 1);
-}
+// static void emulated_drdy_timer_callback(void* arg)
+// {
+//     // High-precision pulse emulation matching real hardware behavior
+//     gpio_set_level(DRDY_PIN, 0);
+//     esp_rom_delay_us(10);
+//     gpio_set_level(DRDY_PIN, 1);
+// }
 
 extern "C" void app_main(void)
 {
+    gpio_config_t analog_power_cfg = {
+        .pin_bit_mask = (1ULL << ANPWREN_PIN),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+
+    ESP_ERROR_CHECK(gpio_config(&analog_power_cfg));
+
+    ESP_ERROR_CHECK(gpio_set_level(ANPWREN_PIN, 1));  // Enable LDO
+
+    // Wait for analog rails to settle
+    vTaskDelay(pdMS_TO_TICKS(250));
+
     spi_bus_config_t bus_cfg = {};
     bus_cfg.miso_io_num = MISO_PIN;
     bus_cfg.mosi_io_num = MOSI_PIN;
@@ -67,31 +103,41 @@ extern "C" void app_main(void)
     ESP_ERROR_CHECK(ads1299_init(&dev1));
 
     // Run some configs...
+    // ESP_ERROR_CHECK(ads1299_disable_continuous_read(&dev1));
+    // uint8_t device_id = 1;
+    // ESP_ERROR_CHECK(ads1299_read_register(&dev1, ADS1299_REG_ID, &device_id));
+    // ESP_LOGI(TAG, "Device ID: %d", device_id);
 
-    // Ensure ads1299 can transmit data by sending RDATAC command
-    ads1299_enable_continuous_read(&dev1);
 
+
+    // 1. Enter RDATAC (Read Data Continuous) mode
+    ESP_ERROR_CHECK(ads1299_enable_continuous_read(&dev1));
+
+    // 2. Configure continuous acquisition parameters
     ads1299_continuous_config_t cont_cfg = {};
     cont_cfg.on_chunk = on_chunk;
     cont_cfg.chunk_duration_ms = ADS1299_DEFAULT_CHUNK_MS; // 100 ms chunks
-    cont_cfg.ring_buffer_chunks = ADS1299_RING_BUF_SLOTS; // 8 chunks in ring buffer
+    cont_cfg.ring_buffer_chunks = ADS1299_RING_BUF_SLOTS;  // 8 chunks in ring buffer
     cont_cfg.task_priority = configMAX_PRIORITIES - 2;
     cont_cfg.task_core = 0;
     ESP_ERROR_CHECK(ads1299_start_continuous(&dev1, &cont_cfg));
 
+    // 3. CRITICAL: Start conversions so the ADC begins pulsing DRDY and triggering interrupts!
+    ESP_ERROR_CHECK(ads1299_start(&dev1));
 
 
-    // 2. Configure a dedicated microsecond-resolution hardware timer
-    esp_timer_create_args_t periodic_timer_args = {}; // Zero-initialize everything first
-    periodic_timer_args.callback = &emulated_drdy_timer_callback;
-    periodic_timer_args.name = "emulated_drdy";
 
-    esp_timer_handle_t periodic_timer;
-    ESP_ERROR_CHECK(esp_timer_create(&periodic_timer_args, &periodic_timer));
-
-    // 3. Start the timer at exactly 4000 microseconds (250 Hz)
-    // This runs completely independently of FreeRTOS task slicing
-    ESP_ERROR_CHECK(esp_timer_start_periodic(periodic_timer, 4000));
+    // // 2. Configure a dedicated microsecond-resolution hardware timer
+    // esp_timer_create_args_t periodic_timer_args = {}; // Zero-initialize everything first
+    // periodic_timer_args.callback = &emulated_drdy_timer_callback;
+    // periodic_timer_args.name = "emulated_drdy";
+    //
+    // esp_timer_handle_t periodic_timer;
+    // ESP_ERROR_CHECK(esp_timer_create(&periodic_timer_args, &periodic_timer));
+    //
+    // // 3. Start the timer at exactly 4000 microseconds (250 Hz)
+    // // This runs completely independently of FreeRTOS task slicing
+    // ESP_ERROR_CHECK(esp_timer_start_periodic(periodic_timer, 4000));
 
     // Fall into standard execution loop
     for (;;) {

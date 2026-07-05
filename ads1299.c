@@ -1,3 +1,6 @@
+#include <stdio.h>
+#include <math.h>
+
 #include "esp_log.h"
 #include "esp_err.h"
 #include "esp_check.h"
@@ -14,8 +17,9 @@
 
 static const char *TAG = "ADS1299";
 
-
-
+// ----------------------------------------
+// Private helper functions to be used by the driver and not the user
+// ----------------------------------------
 struct ads1299_dma_ctx {
 
     /* ── DMA staging ─────────────────────────────────────────────── */
@@ -201,44 +205,33 @@ ads1299_t ads1299_create(const ads1299_config_t *cfg)
 /* init */
 esp_err_t ads1299_init(ads1299_t *dev)
 {
-    if (!dev) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    if (dev->initialized) {
-        return ESP_ERR_INVALID_STATE;
-    }
-
-    esp_err_t ret = ESP_OK;
+    if (!dev) return ESP_ERR_INVALID_ARG;
+    if (dev->initialized) return ESP_ERR_INVALID_STATE;
 
     ESP_LOGI(TAG, "Initializing ADS1299");
 
-    /* ---------------- GPIO setup ---------------- */
+    /* 1. GPIO setup */
     gpio_config_t io_cfg = {
-        .pin_bit_mask =
-            (1ULL << dev->config.reset_pin) |
-            (1ULL << dev->config.start_pin),
+        .pin_bit_mask = (1ULL << dev->config.reset_pin) | (1ULL << dev->config.start_pin),
         .mode = GPIO_MODE_OUTPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE
     };
-
     ESP_RETURN_ON_ERROR(gpio_config(&io_cfg), TAG, "GPIO config failed");
 
-    gpio_config_t drdy_config = {};
-    drdy_config.pin_bit_mask = (1ULL << dev->config.drdy_pin);
-    drdy_config.mode = GPIO_MODE_INPUT_OUTPUT; // TODO: Change to only input - output used to fake drdy falling
-    drdy_config.pull_up_en = GPIO_PULLUP_ENABLE;
-    drdy_config.intr_type = GPIO_INTR_NEGEDGE;
-
+    gpio_config_t drdy_config = {
+        .pin_bit_mask = (1ULL << dev->config.drdy_pin),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .intr_type = GPIO_INTR_NEGEDGE
+    };
     ESP_RETURN_ON_ERROR(gpio_config(&drdy_config), TAG, "DRDY GPIO config failed");
 
     gpio_set_level(dev->config.reset_pin, 1);
     gpio_set_level(dev->config.start_pin, 0);
 
-    /* ---------------- SPI bus ---------------- */
-
+    /* 2. SPI bus device add (SPI Mode 1: CPOL=0, CPHA=1) */
     spi_device_interface_config_t dev_cfg = {
         .mode = 1,
         .clock_speed_hz = 4 * 1000 * 1000,
@@ -246,157 +239,105 @@ esp_err_t ads1299_init(ads1299_t *dev)
         .cs_ena_pretrans = 2,
         .cs_ena_posttrans = 4,
         .queue_size = 25,
-        .post_cb = spi_post_transfer_cb
+        .post_cb = NULL /* Set dynamically during continuous start */
     };
-
-    ESP_RETURN_ON_ERROR(
-        spi_bus_add_device(dev->config.spi_host, &dev_cfg, &dev->spi_handle),
-        TAG,
-        "SPI device add failed"
-    );
-
-    /* ---------------- driver state ---------------- */
+    ESP_RETURN_ON_ERROR(spi_bus_add_device(dev->config.spi_host, &dev_cfg, &dev->spi_handle), TAG, "SPI add failed");
 
     dev->mutex = xSemaphoreCreateMutex();
-    if (!dev->mutex) {
-        return ESP_ERR_NO_MEM;
+    if (!dev->mutex) return ESP_ERR_NO_MEM;
+
+    /* 3. Allow analog rails and VCAP1 to settle post power-on */
+    vTaskDelay(pdMS_TO_TICKS(250));
+
+    /* 4. Hardware reset pulse + mandatory post-reset delay */
+    ESP_RETURN_ON_ERROR(ads1299_reset_hardware(dev), TAG, "Hardware reset failed");
+
+    /* 5. Issue SDATAC to exit power-on default RDATAC mode before register access */
+    ESP_RETURN_ON_ERROR(ads1299_disable_continuous_read(dev), TAG, "SDATAC failed");
+
+    /* 6. Verify Device ID */
+    uint8_t dev_id = 0;
+    ESP_RETURN_ON_ERROR(ads1299_read_register(dev, ADS1299_REG_ID, &dev_id), TAG, "Read ID failed");
+    ESP_LOGI(TAG, "Hardware Device ID: 0x%02X (%d)", dev_id, dev_id);
+    switch (dev_id & 0x1F) {
+        case 0x1C:
+            ESP_LOGI(TAG, "ADS1299-4 detected");
+            break;
+
+        case 0x1D:
+            ESP_LOGI(TAG, "ADS1299-6 detected");
+            break;
+
+        case 0x1E:
+            ESP_LOGI(TAG, "ADS1299-8 detected");
+            break;
+
+        default:
+            ESP_LOGW(TAG, "Unknown device ID: 0x%02X", dev_id);
+            break;
     }
 
-    /* ---------------- ADS1299 hardware powerup sequence ---------------- */
-    esp_err_t err;
-    /*
-     * 1. Turn on external clock
-     * 2. Set CLKSEL = 1 and wait for wakeup
-     * 3. Set PDWN and RESET = 1
-     * 4. wait for VCAP >= 1.1V
-     * 5. Reset pulse and wait for 18 tCLKs
-     * 6. SDATAC
-     * 7. External reference logic?
-     * 8. Write certin registers
-     * 9. Set start = 1
-     * 10. Set to RDATAC
-     * 11. Capture data and check noise
-     * 12. Set test signals
-     * 13. Caputure data and Test Signals
-     */
+    /* 7. Configure Data Rate and Internal Reference Buffer */
+    ESP_RETURN_ON_ERROR(ads1299_write_register(dev, ADS1299_REG_CONFIG1, 0x90 | dev->config.sample_rate), TAG, "Write CONFIG1 failed");
+    ESP_RETURN_ON_ERROR(ads1299_write_register(dev, ADS1299_REG_CONFIG3, 0xE0), TAG, "Write CONFIG3 failed");
+    vTaskDelay(pdMS_TO_TICKS(150)); /* Allow internal VREF buffer to settle */
 
-
-    // 1. Analog and Digital Power-Up
-    // (Assumes power rails are stable before calling this sequence)
-
-    // 2. Clock Selection
-    //if (use_external_clock) {
-        // Set CLKSEL Pin = 0 and Provide External Clock fCLK = 2.048 MHz
-        // Note: CLKSEL is typically a hardware pin. If tied to a GPIO, control it here.
-        // e.g., gpio_set_level(dev->config.clksel_pin, 0);
-    //} else {
-        // Set CLKSEL Pin = 1 and Wait for Oscillator to Wake Up
-        // e.g., gpio_set_level(dev->config.clksel_pin, 1);
-        // If START pin is tied High, DRDY will toggle at fCLK / 8192 after this step
-    //}
-
-    // 3. Reset and Power Down Pin Setup
-    // Set PDWN = 1 and RESET = 1
-    // gpio_set_level(dev->config.pdwn_pin, 1);
-    err = gpio_set_level(dev->config.reset_pin, 1);
-    ESP_ERROR_CHECK(err);
-    // 4. Wait for VCAP1 >= 1.1 V
-    // If VCAP1 < 1.1 V at t_POR, continue waiting until VCAP1 >= 1.1 V
-    // Note: Usually implemented as a fixed conservative safe delay (e.g., 500ms total)
-    // unless VCAP1 is actively monitored by an ADC channel on the MCU.
-    vTaskDelay(pdMS_TO_TICKS(350));
-
-    // 5. Issue Reset Pulse, Wait for 18 tCLKs
-    // Hardware reset pulse: pull low, wait (~2µs), pull high, wait 18 tCLKs (~9µs)
-    err = ads1299_reset_hardware(dev);
-    ESP_ERROR_CHECK(err);
-
-    // 6. Send SDATAC Command
-    // Device wakes up in RDATAC mode, so send SDATAC so registers can be written
-    err = ads1299_disable_continuous_read(dev);
-    ESP_ERROR_CHECK(err);
-
-    // 7. External / Internal Reference Configuration
-    // if (use_external_reference) {
-    //     // No action required on PDB_REFBUF if using external reference
-    // } else {
-    //     // If Using Internal Reference, Send This Command: WREG CONFIG3 E0h
-    //     err = ads1299_write_register(dev, ADS1299_REG_CONFIG3, 0xE0);
-    //     if (err != ESP_OK) return err;
-    //
-    //     // Set PDB_REFBUF = 1 and Wait for Internal Reference to Settle
-    //     // Internal reference settling time typically takes ~150ms
-    //     vTaskDelay(pdMS_TO_TICKS(150));
-    // }
-
-    // 8. Write Certain Registers, Including Input Short
-    // WREG CONFIG1 96h (Set Device for DR = fMOD / 4096)
-    err = ads1299_write_register(dev, ADS1299_REG_CONFIG1, dev->config.sample_rate);
-    ESP_ERROR_CHECK(err);
-
-    // WREG CONFIG2 C0h
-    err = ads1299_write_register(dev, ADS1299_REG_CONFIG2, 0xC0);
-    ESP_ERROR_CHECK(err);
-
-    // WREG CHnSET 01h (Set All Channels to Input Short)
+    /* 8. Baseline Short Evaluation (CHnSET = 0x01) */
+    ESP_RETURN_ON_ERROR(ads1299_write_register(dev, ADS1299_REG_CONFIG2, 0xC0), TAG, "Write CONFIG2 failed");
     for (uint8_t i = 1; i <= 8; i++) {
-        err = ads1299_write_register(dev, (ADS1299_REG_CH1SET + (i - 1)), 0x01);
-        ESP_ERROR_CHECK(err);
+        ESP_RETURN_ON_ERROR(ads1299_write_register(dev, (ADS1299_REG_CH1SET + (i - 1)), 0x01), TAG, "Write CHnSET failed");
     }
 
-    // 9. Set START = 1
-    // Activate Conversion. After this point DRDY toggles at fCLK / 8192
-    err = ads1299_start(dev);
-    ESP_ERROR_CHECK(err);
+    /* Start active conversion to generate hardware DRDY pulses */
+    ESP_RETURN_ON_ERROR(ads1299_start(dev), TAG, "START assertion failed");
 
-    // 10. RDATAC
-    // Put the Device Back in RDATAC Mode
-    err = ads1299_enable_continuous_read(dev);
-    ESP_ERROR_CHECK(err);
+    /* FIX: Allow internal digital filter to settle (4+ cycles at 250 SPS ~ 20ms) */
+    vTaskDelay(pdMS_TO_TICKS(25));
 
-    // 11. Capture Data and Check Noise
-    // Look for DRDY and issue 24 + n x 24 SCLKs
+    /* FIX: Wait for a fresh DRDY edge (high-to-low transition) */
+    while (gpio_get_level(dev->config.drdy_pin) == 0); // Make sure it isn't already low
+    while (gpio_get_level(dev->config.drdy_pin) == 1); // Wait for the drop edge
+
     ads1299_sample_t noise_sample;
-    // (In application logic, you would wait for the DRDY pin interrupt here)
-    err = ads1299_read_sample(dev, &noise_sample);
-    ESP_ERROR_CHECK(err);
-
-    // 12. Set Test Signals
-    // Activate a (1 mV x VREF / 2.4) Square-Wave Test Signal On All Channels
-
-    // Step A: SDATAC (Must exit RDATAC to write registers)
-    err = ads1299_disable_continuous_read(dev);
-    ESP_ERROR_CHECK(err);
-
-    // Step B: WREG CONFIG2 D0h
-    err = ads1299_write_register(dev, ADS1299_REG_CONFIG2, 0xD0);
-    ESP_ERROR_CHECK(err);
-
-    // Step C: WREG CHnSET 05h (Set all channels to Test Signal)
-    for (uint8_t i = 1; i <= 8; i++) {
-        err = ads1299_write_register(dev, (ADS1299_REG_CH1SET + (i - 1)), 0x05);
-        ESP_ERROR_CHECK(err);
+    if (ads1299_read_sample(dev, &noise_sample) == ESP_OK) {
+        ESP_LOGI(TAG, "Baseline Short Status Bytes: 0x%02X 0x%02X 0x%02X",
+                 noise_sample.status[0], noise_sample.status[1], noise_sample.status[2]);
+        ESP_LOGI(TAG, "CH1 Short Raw Counts: %ld", noise_sample.channels[0]);
+    } else {
+        ESP_LOGE(TAG, "Failed to read baseline short sample");
     }
 
-    // Step D: RDATAC
-    err = ads1299_enable_continuous_read(dev);
-    ESP_ERROR_CHECK(err);
+    /* 9. Test Signal Verification (CHnSET = 0x05) */
+    ESP_RETURN_ON_ERROR(ads1299_write_register(dev, ADS1299_REG_CONFIG2, 0xD0), TAG, "Write CONFIG2 test failed");
+    for (uint8_t i = 1; i <= 8; i++) {
+        ESP_RETURN_ON_ERROR(ads1299_write_register(dev, (ADS1299_REG_CH1SET + (i - 1)), 0x05), TAG, "Write CHnSET test failed");
+    }
 
-    // 13. Capture Data and Test Signal
-    // Look for DRDY and Issue 24 + n x 24 SCLKs
-    ads1299_sample_t test_signal_sample;
-    // (In application logic, wait for DRDY pin interrupt)
-    err = ads1299_read_sample(dev, &test_signal_sample);
-    ESP_ERROR_CHECK(err);
+    /* FIX: Allow internal digital filter to settle to the test signal wave */
+    vTaskDelay(pdMS_TO_TICKS(25));
 
+    /* FIX: Wait for a fresh DRDY edge */
+    while (gpio_get_level(dev->config.drdy_pin) == 0);
+    while (gpio_get_level(dev->config.drdy_pin) == 1);
 
-    ESP_LOGI(TAG, "ADS1299 initialized");
+    ads1299_sample_t test_sample;
+    if (ads1299_read_sample(dev, &test_sample) == ESP_OK) {
+        ESP_LOGI(TAG, "Test Signal Status Bytes: 0x%02X 0x%02X 0x%02X",
+                 test_sample.status[0], test_sample.status[1], test_sample.status[2]);
+        ESP_LOGI(TAG, "CH1 Test Signal Raw Counts: %ld", test_sample.channels[0]);
+    }
 
+    /* 10. Stop conversions and restore normal channel configuration (0x00) */
+    ESP_RETURN_ON_ERROR(ads1299_stop(dev), TAG, "STOP failed");
+    ESP_RETURN_ON_ERROR(ads1299_write_register(dev, ADS1299_REG_CONFIG2, 0xC0), TAG, "Restore CONFIG2 failed");
+    for (uint8_t i = 1; i <= 8; i++) {
+        ESP_RETURN_ON_ERROR(ads1299_write_register(dev, (ADS1299_REG_CH1SET + (i - 1)), 0x00), TAG, "Restore CHnSET failed");
+    }
+
+    ESP_LOGI(TAG, "ADS1299 successfully initialized and ready for streaming");
     dev->initialized = true;
-
-    return ret;
+    return ESP_OK;
 }
-
 
 /* deinit */
 esp_err_t ads1299_deinit(ads1299_t *dev)
@@ -442,177 +383,191 @@ esp_err_t ads1299_deinit(ads1299_t *dev)
 
 esp_err_t ads1299_write_register(ads1299_t* dev, uint8_t reg, uint8_t value)
 {
-    // WREG command: two command bytes followed by the register value.
-    // Byte 0: 0x40 | reg address
-    // Byte 1: number of registers to write minus 1 (0x00 = write 1 register)
-    // Byte 2: value
-    uint8_t tx[3] = {
-        (uint8_t)(ADS1299_CMD_WREG | (reg & 0x1F)),
-        0x00,
-        value,
-    };
+    if (!dev) return ESP_ERR_INVALID_ARG;
 
+    ESP_RETURN_ON_ERROR(spi_device_acquire_bus(dev->spi_handle, portMAX_DELAY), TAG, "Acquire bus failed");
 
-    spi_transaction_t t = {
-        .length = 8 * 3,
-        .tx_buffer = tx,
-        .rx_buffer = NULL,
-    };
+    uint8_t tx_cmd[2] = { (uint8_t)(ADS1299_CMD_WREG | (reg & 0x1F)), 0x00 };
+    spi_transaction_t t_cmd = {0};
+    t_cmd.flags = SPI_TRANS_CS_KEEP_ACTIVE;
+    t_cmd.length = 16;
+    t_cmd.tx_buffer = tx_cmd;
 
-    esp_err_t ret = spi_device_polling_transmit(dev->spi_handle, &t);
+    esp_err_t err = spi_device_polling_transmit(dev->spi_handle, &t_cmd);
+    if (err != ESP_OK) {
+        spi_device_release_bus(dev->spi_handle);
+        return err;
+    }
 
-    return ret;
+    esp_rom_delay_us(5);
+
+    uint8_t tx_data[1] = {value};
+    spi_transaction_t t_data = {0};
+    t_data.length = 8;
+    t_data.tx_buffer = tx_data;
+
+    err = spi_device_polling_transmit(dev->spi_handle, &t_data);
+    spi_device_release_bus(dev->spi_handle);
+
+    return err;
 }
 
 esp_err_t ads1299_read_register(ads1299_t* dev, uint8_t reg, uint8_t* value)
 {
-    // RREG command: two command bytes, then clock out one byte to receive.
-    // Byte 0: 0x20 | reg address
-    // Byte 1: number of registers to read minus 1 (0x00 = read 1 register)
-    // Byte 2: dummy TX byte — chip drives MISO with the register value
-    uint8_t tx[3] = {
-        (uint8_t)(ADS1299_CMD_RREG | (reg & 0x1F)),
-        0x00,
-        0x00,
-    };
-    uint8_t rx[3] = {0};
+    if (!dev || !value) return ESP_ERR_INVALID_ARG;
 
-    spi_transaction_t t = {
-        .length = 8 * 3,
-        .tx_buffer = tx,
-        .rx_buffer = rx,
-    };
+    /* 1. Lock the bus to prevent background tasks from interrupting */
+    ESP_RETURN_ON_ERROR(spi_device_acquire_bus(dev->spi_handle, portMAX_DELAY), TAG, "Acquire bus failed");
 
-    esp_err_t ret = spi_device_polling_transmit(dev->spi_handle, &t);
+    /* 2. Send Opcode (16 bits) and force hardware to KEEP CS LOW */
+    uint8_t tx_cmd[2] = { (uint8_t)(ADS1299_CMD_RREG | (reg & 0x1F)), 0x00 };
+    spi_transaction_t t_cmd = {0};
+    t_cmd.flags = SPI_TRANS_CS_KEEP_ACTIVE; // Keep CS asserted
+    t_cmd.length = 16;
+    t_cmd.tx_buffer = tx_cmd;
 
-
-
-
-    if (ret == ESP_OK) {
-        *value = rx[2];
+    esp_err_t err = spi_device_polling_transmit(dev->spi_handle, &t_cmd);
+    if (err != ESP_OK) {
+        spi_device_release_bus(dev->spi_handle);
+        return err;
     }
 
-    return ret;
+    /* 3. Mandatory t_SDECODE delay while CS is held low */
+    esp_rom_delay_us(5); // 5us safely exceeds 4 tCLKs
+
+    /* 4. Clock out the payload and allow CS to naturally release */
+    uint8_t rx_data[1] = {0};
+    spi_transaction_t t_data = {0};
+    t_data.length = 8;
+    t_data.rxlength = 8;
+    t_data.rx_buffer = rx_data;
+
+    err = spi_device_polling_transmit(dev->spi_handle, &t_data);
+    spi_device_release_bus(dev->spi_handle);
+
+    if (err == ESP_OK) {
+        *value = rx_data[0];
+    }
+    return err;
 }
+
 
 esp_err_t ads1299_write_registers(ads1299_t* dev, uint8_t start_reg, const uint8_t* data, size_t count)
 {
-    // Same as write_register but byte 1 is (count - 1) and followed by count value bytes
-    uint8_t tx[2 + count];
-    tx[0] = (uint8_t)(ADS1299_CMD_WREG | (start_reg & 0x1F));
-    tx[1] = (uint8_t)(count - 1);
+    if (!dev || !data || count == 0) return ESP_ERR_INVALID_ARG;
+
+    size_t total_len = 2 + count;
+    uint8_t* tx_buf = (uint8_t*)calloc(1, total_len);
+    if (!tx_buf) return ESP_ERR_NO_MEM;
+
+    tx_buf[0] = (uint8_t)(ADS1299_CMD_WREG | (start_reg & 0x1F));
+    tx_buf[1] = (uint8_t)(count - 1);
     for (size_t i = 0; i < count; i++) {
-        tx[2 + i] = data[i];
+        tx_buf[2 + i] = data[i];
     }
 
-    spi_transaction_t t = {
-        .length = 8 * (2 + count),
-        .tx_buffer = tx,
-        .rx_buffer = NULL,
-    };
+    spi_transaction_t t = {0};
+    t.length = total_len * 8;
+    t.tx_buffer = tx_buf;
 
-    esp_err_t ret = spi_device_polling_transmit(dev->spi_handle, &t);
-
-
-    return ret;
+    esp_err_t err = spi_device_polling_transmit(dev->spi_handle, &t);
+    free(tx_buf);
+    esp_rom_delay_us(ADS1299_T_SDECODE);
+    return err;
 }
 
 esp_err_t ads1299_read_registers(ads1299_t* dev, uint8_t start_reg, uint8_t* data, size_t count)
 {
-    // Same as read_register but byte 1 is (count - 1) and count bytes are received after
-    uint8_t tx[2 + count];
-    tx[0] = (uint8_t)(ADS1299_CMD_RREG | (start_reg & 0x1F));
-    tx[1] = (uint8_t)(count - 1);
-    for (size_t i = 0; i < count; i++) {
-        tx[2 + i] = 0x00;
+    if (!dev || !data || count == 0) return ESP_ERR_INVALID_ARG;
+
+    /* For multi-byte reads, allocate a temporary buffer for Full-Duplex TX/RX */
+    size_t total_len = 2 + count;
+    uint8_t* tx_buf = (uint8_t*)calloc(1, total_len);
+    uint8_t* rx_buf = (uint8_t*)calloc(1, total_len);
+    if (!tx_buf || !rx_buf) {
+        free(tx_buf);
+        free(rx_buf);
+        return ESP_ERR_NO_MEM;
     }
 
-    uint8_t rx[2 + count];
+    tx_buf[0] = (uint8_t)(ADS1299_CMD_RREG | (start_reg & 0x1F));
+    tx_buf[1] = (uint8_t)(count - 1);
 
+    spi_transaction_t t = {0};
+    t.length = total_len * 8;
+    t.tx_buffer = tx_buf;
+    t.rx_buffer = rx_buf;
 
-
-
-    spi_transaction_t t = {
-        .length = 8 * (2 + count),
-        .tx_buffer = tx,
-        .rx_buffer = rx,
-    };
-
-    esp_err_t ret = spi_device_polling_transmit(dev->spi_handle, &t);
-
-
-
-
-    if (ret == ESP_OK) {
+    esp_err_t err = spi_device_polling_transmit(dev->spi_handle, &t);
+    if (err == ESP_OK) {
+        /* Copy payloads starting from byte index 2 */
         for (size_t i = 0; i < count; i++) {
-            data[i] = rx[2 + i];
+            data[i] = rx_buf[2 + i];
         }
     }
 
-    return ret;
+    free(tx_buf);
+    free(rx_buf);
+    esp_rom_delay_us(ADS1299_T_SDECODE);
+    return err;
 }
 
-esp_err_t ads1299_send_command(ads1299_t* dev, uint8_t command)
+esp_err_t ads1299_send_command(ads1299_t* dev, uint8_t cmd)
 {
-    // Assert CS pin
+    if (!dev) return ESP_ERR_INVALID_ARG;
 
-
-
-    // FIX 1: = {0} zeroes out the override_freq_hz garbage memory
+    uint8_t cmd_byte = cmd;
     spi_transaction_t t = {0};
-
-    // FIX 2: Using tx_data avoids DMA stack alignment issues entirely
-    t.flags = SPI_TRANS_USE_TXDATA;
     t.length = 8;
-    t.tx_data[0] = command;
+    t.tx_buffer = &cmd_byte;
 
-    esp_err_t ret = spi_device_polling_transmit(dev->spi_handle, &t);
-
-
-
-    ESP_ERROR_CHECK(ret);
-
-    // Deassert CS pin
-
-
-    return ret;
+    ESP_RETURN_ON_ERROR(spi_device_polling_transmit(dev->spi_handle, &t), TAG, "SPI command failed");
+    esp_rom_delay_us(5); // Enforce t_SCCS delay (>= 4 tCLKs)
+    return ESP_OK;
 }
-
 esp_err_t ads1299_read_data(ads1299_t* dev, uint8_t* buffer)
 {
     if (!dev || !buffer) {
         return ESP_ERR_INVALID_ARG;
     }
 
+    /* 1. Explicitly acquire exclusive SPI bus lock before keeping CS active across transactions */
+    ESP_RETURN_ON_ERROR(spi_device_acquire_bus(dev->spi_handle, portMAX_DELAY), TAG, "Failed to acquire SPI bus");
 
+    /* Transaction 1: Send RDATA opcode (0x12) and KEEP CS ASSERTED (LOW) */
+    uint8_t cmd = ADS1299_CMD_RDATA;
+    spi_transaction_t t_cmd = {
+        .length = 8,
+        .tx_buffer = &cmd,
+        .flags = SPI_TRANS_CS_KEEP_ACTIVE
+    };
 
-
-    static const uint8_t cmd = ADS1299_CMD_RDATA;
-
-    uint8_t tx[ADS1299_FRAME_SIZE] = {0};
-    uint8_t rx[ADS1299_FRAME_SIZE] = {0};
-
-    spi_transaction_t t = {0};
-
-    t.length = ADS1299_FRAME_SIZE * 8;
-    t.tx_buffer = tx;
-    t.rx_buffer = rx;
-
-    tx[0] = cmd;
-
-    esp_err_t ret = spi_device_polling_transmit(dev->spi_handle, &t);
-
-
-
-
-    if (ret != ESP_OK) {
-        return ret;
+    esp_err_t err = spi_device_polling_transmit(dev->spi_handle, &t_cmd);
+    if (err != ESP_OK) {
+        spi_device_release_bus(dev->spi_handle); /* Always release lock on early error */
+        ESP_LOGE(TAG, "RDATA cmd failed: %s", esp_err_to_name(err));
+        return err;
     }
 
-    // copy only meaningful data
-    memcpy(buffer, rx, ADS1299_FRAME_SIZE);
+    /* Wait mandatory t_SDECODE (4 tCLKs ~ 2 us) while CS remains held LOW */
+    esp_rom_delay_us(ADS1299_T_SDECODE);
 
-    return ESP_OK;
+    /* Transaction 2: Clock out 27 data bytes. CS deasserts automatically after this finishes. */
+    spi_transaction_t t_data = {
+        .length = ADS1299_FRAME_SIZE * 8,
+        .rxlength = ADS1299_FRAME_SIZE * 8,
+        .tx_buffer = NULL,
+        .rx_buffer = buffer
+    };
+    err = spi_device_polling_transmit(dev->spi_handle, &t_data);
+
+    /* 2. Release bus lock regardless of transaction 2 outcome */
+    spi_device_release_bus(dev->spi_handle);
+
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "RDATA payload read failed: %s", esp_err_to_name(err));
+    }
+    return err;
 }
 
 esp_err_t ads1299_read_sample(ads1299_t* dev, ads1299_sample_t* sample)
@@ -621,26 +576,10 @@ esp_err_t ads1299_read_sample(ads1299_t* dev, ads1299_sample_t* sample)
         return ESP_ERR_INVALID_ARG;
     }
 
-    uint8_t buffer[ADS1299_FRAME_SIZE];
+    uint8_t buffer[ADS1299_FRAME_SIZE] = {0};
+    ESP_RETURN_ON_ERROR(ads1299_read_data(dev, buffer), TAG, "Read frame failed");
 
-    esp_err_t ret = ads1299_read_data(dev, buffer);
-    if (ret != ESP_OK) {
-        return ret;
-    }
-
-    // First 3 bytes are status
-    sample->status[0] = buffer[0];
-    sample->status[1] = buffer[1];
-    sample->status[2] = buffer[2];
-
-    // Remaining 24 bytes are 8 channels of 3 bytes each, 24-bit signed MSB first
-    for (int ch = 0; ch < 8; ch++) {
-        int offset = 3 + ch * 3;
-        sample->channels[ch] = ((int32_t)(int8_t)buffer[offset] << 16)
-                              | ((uint32_t)buffer[offset + 1] << 8)
-                              |  (uint32_t)buffer[offset + 2];
-    }
-
+    ads1299_parse_frame(buffer, esp_timer_get_time(), sample);
     return ESP_OK;
 }
 
@@ -657,17 +596,24 @@ esp_err_t ads1299_stop(ads1299_t* dev)
 
 esp_err_t ads1299_reset_hardware(ads1299_t* dev)
 {
-    esp_err_t ret = gpio_set_level(dev->config.reset_pin, 0);
-    esp_rom_delay_us(ADS1299_T_RESET);
-    gpio_set_level(dev->config.reset_pin, 1);
+    if (!dev) return ESP_ERR_INVALID_ARG;
 
-    return ret;
+    ESP_RETURN_ON_ERROR(gpio_set_level(dev->config.reset_pin, 0), TAG, "RESET low failed");
+    esp_rom_delay_us(ADS1299_T_RESET); /* Hold LOW >= 18 tCLKs (~9 us) */
+    ESP_RETURN_ON_ERROR(gpio_set_level(dev->config.reset_pin, 1), TAG, "RESET high failed");
+
+    /* CRITICAL FIX: Section 10.1.1 mandates waiting t_POR (2^18 tCLKs ~ 128 ms)
+     * post-reset before issuing SDATAC or any register commands.
+     * We delay 150 ms to guarantee crystal stability and core boot completion. */
+    vTaskDelay(pdMS_TO_TICKS(150));
+    return ESP_OK;
 }
 
 esp_err_t ads1299_reset_software(ads1299_t* dev)
 {
     esp_err_t ret = ads1299_send_command(dev, ADS1299_CMD_RESET);
-    esp_rom_delay_us(ADS1299_T_RESET);
+    /* Software reset also requires t_POR stabilization before issuing SDATAC */
+    vTaskDelay(pdMS_TO_TICKS(150));
     return ret;
 }
 
