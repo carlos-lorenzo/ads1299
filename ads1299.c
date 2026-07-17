@@ -971,6 +971,66 @@ void ads1299_parse_frame(const uint8_t* raw, int64_t timestamp, ads1299_sample_t
 
 }
 
+esp_err_t ads1299_set_channel_gain(ads1299_t *dev, uint8_t channel, ads1299_pga_gain_t gain)
+{
+    if (!dev) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (channel < 1 || channel > ADS1299_NUM_CHANNELS) {
+        ESP_LOGE(TAG, "Invalid channel: %d. Must be 1 to %d", channel, ADS1299_NUM_CHANNELS);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    /* Target register is CH1SET (0x05) + (channel - 1) */
+    uint8_t reg_addr = ADS1299_REG_CH1SET + (channel - 1);
+    uint8_t current_val = 0;
+
+    /* 1. Read the current configuration to avoid clobbering MUX or PD bits */
+    ESP_RETURN_ON_ERROR(
+        ads1299_read_register(dev, reg_addr, &current_val),
+        TAG,
+        "Failed to read CH%dSET register before modifying gain",
+        channel
+    );
+
+    /* 2. Mask out the current gain bits (bits 6:4 -> 0x70) */
+    uint8_t new_val = current_val & ~0x70;
+
+    /* 3. Bitwise OR the new gain enum value */
+    new_val |= (uint8_t)gain;
+
+    /* 4. Write the updated value back */
+    ESP_RETURN_ON_ERROR(
+        ads1299_write_register(dev, reg_addr, new_val),
+        TAG,
+        "Failed to write CH%dSET register for gain setting",
+        channel
+    );
+
+    ESP_LOGD(TAG, "Channel %d gain updated. CH%dSET: 0x%02X -> 0x%02X",
+             channel, channel, current_val, new_val);
+
+    return ESP_OK;
+}
+
+esp_err_t ads1299_set_all_channels_gain(ads1299_t *dev, ads1299_pga_gain_t gain)
+{
+    if (!dev) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    for (uint8_t ch = 1; ch <= ADS1299_NUM_CHANNELS; ch++) {
+        ESP_RETURN_ON_ERROR(
+            ads1299_set_channel_gain(dev, ch, gain),
+            TAG,
+            "Failed to set gain on channel %d during bulk update",
+            ch
+        );
+    }
+
+    return ESP_OK;
+}
+
 uint32_t ads1299_sample_rate_to_hz(ads1299_sample_rate_t rate)
 {
     switch (rate)

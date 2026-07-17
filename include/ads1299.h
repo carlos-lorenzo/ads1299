@@ -363,6 +363,35 @@ RingbufHandle_t ads1299_get_ring_buffer(const ads1299_t *dev);
 void ads1299_parse_frame(const uint8_t *raw, int64_t timestamp,
                          ads1299_sample_t *out);
 
+
+
+/**
+ * @brief Set the Programmable Gain Amplifier (PGA) gain for a specific ADS1299 channel.
+ *
+ * This function performs a read-modify-write to the corresponding CHnSET register.
+ * It modifies only bits [6:4] and leaves the power-down and MUX settings intact.
+ *
+ * @note The ADS1299 must be in SDATAC (Stop Read Data Continuous) mode before
+ * calling this function.
+ *
+ * @param[in,out] dev     Device handle.
+ * @param[in]     channel Channel number (1 to ADS1299_NUM_CHANNELS).
+ * @param[in]     gain    Desired PGA gain setting (e.g., ADS1299_PGA_GAIN_24).
+ * @return ESP_OK on success, ESP_ERR_INVALID_ARG for bad channel index,
+ * or SPI transaction error codes.
+ */
+esp_err_t ads1299_set_channel_gain(ads1299_t *dev, uint8_t channel, ads1299_pga_gain_t gain);
+
+/**
+ * @brief Set the Programmable Gain Amplifier (PGA) gain for all ADS1299 channels.
+ *
+ * Useful for establishing a uniform baseline configuration during initialization.
+ * * @param[in,out] dev  Device handle.
+ * @param[in]     gain Desired PGA gain setting for all channels.
+ * @return ESP_OK on success, or the first SPI transaction error encountered.
+ */
+esp_err_t ads1299_set_all_channels_gain(ads1299_t *dev, ads1299_pga_gain_t gain);
+
 /**
  * @brief Convert an ADS1299 sample-rate enum to hertz.
  *

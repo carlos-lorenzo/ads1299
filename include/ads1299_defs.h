@@ -112,7 +112,16 @@ extern "C" {
 #define ADS1299_REG_BIAS_SENSP 0x0D
 /** ADS1299 negative BIAS sense register address. */
 #define ADS1299_REG_BIAS_SENSN 0x0E
+/** ADS1299 SRB1 config register address*/
+#define ADS1299_REG_MISC1 0x15
 
+
+// Bitmaps
+#define ADS1299_MISC1_SRB1_ON   0b00100000 // Turns on SRB1 routing
+#define ADS1299_MISC1_SRB1_OFF  0b00000000 // Turns off SRB1 routing (Default)
+
+#define ADS1299_CONFIG3_BIAS_ON 0b11101100
+#define ADS1299_CONFIG3_BIAS_OFF 0b01100000
 /**
  * @brief ADS1299 output data rates.
  *

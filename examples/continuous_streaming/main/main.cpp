@@ -1,18 +1,23 @@
 #include <inttypes.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "esp_check.h"
+#include "esp_log.h"
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/ringbuf.h"
+
+#include "driver/spi_master.h"
+#include "driver/gpio.h"
+#include "driver/uart.h"
+#include "driver/usb_serial_jtag.h"
+
+
 
 #include "ads1299.h"
 #include "ads1299_defs.h"
-#include "esp_check.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-#include "freertos/queue.h"
-#include "driver/spi_master.h"
-#include "driver/gpio.h"
-#include "esp_log.h"
-#include "esp_rom_sys.h"
-#include "esp_timer.h"
-
 
 #define DRDY_PIN GPIO_NUM_8
 #define MISO_PIN GPIO_NUM_9
@@ -25,41 +30,166 @@
 #define ANPWREN_PIN GPIO_NUM_6
 
 
+/* ── Hardware & Task Config ────────────────────────────────────────────── */
+// Remove the UART1 defines, keep the Ring Buffer defines
+#define TELEMETRY_TASK_CORE    1
+#define TELEMETRY_TASK_PRIO    5
+#define RINGBUF_SIZE_BYTES     (1024 * 16)
+
+/* ── Protocol Config ───────────────────────────────────────────────────── */
+#define FRAME_SYNC_0           0xAA
+#define FRAME_SYNC_1           0x55
+
 static const char *TAG = "ADS1299";
+
+
+/**
+ * @brief Binary telemetry frame header
+ */
+typedef struct __attribute__((packed)) {
+    uint8_t  sync[2];       /**< Synchronization bytes [0xAA, 0x55] */
+    uint16_t length;        /**< Payload length in bytes */
+    uint32_t chunk_seq;     /**< Monotonically increasing sequence number */
+} telemetry_header_t;
+
+/* ── Global State ──────────────────────────────────────────────────────── */
+static RingbufHandle_t s_telemetry_ringbuf = NULL;
+static uint32_t s_chunk_sequence = 0;
+
+static const char *TAG_TLM = "TELEMETRY";
+
+/**
+ * @brief Dedicated task to drain the ring buffer and transmit via UART
+ */
+/**
+ * @brief Dedicated task to drain the ring buffer and transmit via native USB
+ */
+static void telemetry_tx_task(void *arg)
+{
+    size_t item_size;
+
+    while (1) {
+        void *item = xRingbufferReceive(s_telemetry_ringbuf, &item_size, portMAX_DELAY);
+
+        if (item != NULL) {
+            // Bypass stdout and VFS completely. Write directly to the USB hardware FIFO.
+            // This prevents the OS from corrupting binary 0x0A bytes into 0x0D 0x0A.
+            usb_serial_jtag_write_bytes((const char *)item, item_size, portMAX_DELAY);
+
+            vRingbufferReturnItem(s_telemetry_ringbuf, item);
+        }
+    }
+}
+
+void telemetry_init(void)
+{
+    // 1. Install the explicit USB Serial/JTAG driver for raw binary output
+    usb_serial_jtag_driver_config_t usb_config = {
+        .tx_buffer_size = 4096, // Generous TX buffer for high-speed streaming
+        .rx_buffer_size = 256   // Minimal RX buffer (we are mostly transmitting)
+    };
+
+    // Install the driver. Ignore the error if it was already installed by a bootloader/console config.
+    esp_err_t err = usb_serial_jtag_driver_install(&usb_config);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        printf("Failed to install USB Serial/JTAG driver: %s\n", esp_err_to_name(err));
+        abort();
+    }
+
+    // 2. Silence ESP_LOGs so they don't periodically corrupt the binary stream
+    esp_log_level_set("*", ESP_LOG_WARN);
+
+    // 3. Create the No-Split ring buffer for IPC between Core 0 and Core 1
+    s_telemetry_ringbuf = xRingbufferCreate(RINGBUF_SIZE_BYTES, RINGBUF_TYPE_NOSPLIT);
+    if (s_telemetry_ringbuf == NULL) {
+        printf("Failed to create telemetry ring buffer\n");
+        abort();
+    }
+
+    // 4. Spawn the dedicated TX task on Core 1
+    xTaskCreatePinnedToCore(
+        telemetry_tx_task,
+        "tlm_tx_task",
+        4096,
+        NULL,
+        TELEMETRY_TASK_PRIO,
+        NULL,
+        TELEMETRY_TASK_CORE
+    );
+}
+
+
+// void on_chunk(const ads1299_chunk_t *chunk, void *ctx)
+// {
+//     // Defensive check to avoid null pointer dereferencing
+//     if (!chunk || !chunk->samples || chunk->n_samples == 0) {
+//         return;
+//     }
+//
+//     // 1. Correctly log chunk metadata using 64-bit specifiers for timestamps
+//     ESP_LOGI(TAG, "Chunk: %zu samples | Time: %" PRId64 " to %" PRId64 " us | Dropped: %" PRId64,
+//              chunk->n_samples,
+//              chunk->first_timestamp_us,
+//              chunk->last_timestamp_us,
+//              chunk->dropped_count);
+//
+//     // 2. FIXED: Print multiple channels from the FIRST sample (index 0) of this chunk.
+//     // Explicitly use %"PRId32" to match the int32_t channel array precisely.
+//     ESP_LOGI(TAG, "Sample[0] Data -> CH1: %" PRId32 " | CH2: %" PRId32 " | CH3: %" PRId32 " | CH4: %" PRId32 " | CH5: %" PRId32 ,
+//              chunk->samples[0].channels[0],
+//              chunk->samples[0].channels[1],
+//              chunk->samples[0].channels[2],
+//              chunk->samples[0].channels[3],
+//               chunk->samples[0].channels[4]);
+// }
 
 
 void on_chunk(const ads1299_chunk_t *chunk, void *ctx)
 {
-    // Defensive check to avoid null pointer dereferencing
     if (!chunk || !chunk->samples || chunk->n_samples == 0) {
         return;
     }
 
-    // 1. Correctly log chunk metadata using 64-bit specifiers for timestamps
-    ESP_LOGI(TAG, "Chunk: %zu samples | Time: %" PRId64 " to %" PRId64 " us | Dropped: %" PRId64,
-             chunk->n_samples,
-             chunk->first_timestamp_us,
-             chunk->last_timestamp_us,
-             chunk->dropped_count);
+    uint16_t payload_len = chunk->n_samples * sizeof(ads1299_sample_t);
+    size_t total_frame_size = sizeof(telemetry_header_t) + payload_len + 1; // +1 for checksum
+    void *frame_ptr = nullptr;
+    // Use xRingbufferSendAcquire to grab a block of memory directly from the ring buffer.
+    // This avoids needing a secondary intermediate buffer on the stack.
+    xRingbufferSendAcquire(s_telemetry_ringbuf, &frame_ptr, total_frame_size, pdMS_TO_TICKS(5));
 
-    // 2. FIXED: Print multiple channels from the FIRST sample (index 0) of this chunk.
-    // Explicitly use %"PRId32" to match the int32_t channel array precisely.
-    ESP_LOGI(TAG, "Sample[0] Data -> CH1: %" PRId32 " | CH2: %" PRId32 " | CH3: %" PRId32 " | CH4: %" PRId32,
-             chunk->samples[0].channels[0],
-             chunk->samples[0].channels[1],
-             chunk->samples[0].channels[2],
-             chunk->samples[0].channels[3]);
+    if (frame_ptr == NULL) {
+        // Buffer overflow! The TX task isn't draining fast enough.
+        //ESP_LOGW(TAG_TLM, "Ringbuffer full! Dropped %d samples", chunk->n_samples);
+        return;
+    }
+
+    // Cast the acquired memory pointer for sequential writing
+    uint8_t *write_ptr = (uint8_t *)frame_ptr;
+
+    // 1. Write Header
+    telemetry_header_t header = {
+        .sync = {FRAME_SYNC_0, FRAME_SYNC_1},
+        .length = payload_len,
+        .chunk_seq = s_chunk_sequence++
+    };
+    memcpy(write_ptr, &header, sizeof(telemetry_header_t));
+    write_ptr += sizeof(telemetry_header_t);
+
+    // 2. Write Payload
+    memcpy(write_ptr, chunk->samples, payload_len);
+
+    // 3. Calculate and Write Checksum
+    uint8_t checksum = 0;
+    const uint8_t *payload_ptr = (const uint8_t *)chunk->samples;
+    for (size_t i = 0; i < payload_len; i++) {
+        checksum ^= payload_ptr[i];
+    }
+    write_ptr += payload_len;
+    *write_ptr = checksum;
+
+    // Release the acquired memory back to the ring buffer for the TX task to consume
+    xRingbufferSendComplete(s_telemetry_ringbuf, frame_ptr);
 }
-
-
-// 1. Define a clean, high-precision timer callback
-// static void emulated_drdy_timer_callback(void* arg)
-// {
-//     // High-precision pulse emulation matching real hardware behavior
-//     gpio_set_level(DRDY_PIN, 0);
-//     esp_rom_delay_us(10);
-//     gpio_set_level(DRDY_PIN, 1);
-// }
 
 extern "C" void app_main(void)
 {
@@ -108,7 +238,10 @@ extern "C" void app_main(void)
     // ESP_ERROR_CHECK(ads1299_read_register(&dev1, ADS1299_REG_ID, &device_id));
     // ESP_LOGI(TAG, "Device ID: %d", device_id);
 
-
+    ESP_ERROR_CHECK(ads1299_disable_continuous_read(&dev1));
+    ESP_ERROR_CHECK(ads1299_write_register(&dev1, ADS1299_REG_MISC1, ADS1299_MISC1_SRB1_ON));
+    ESP_ERROR_CHECK(ads1299_write_register(&dev1, ADS1299_REG_CONFIG3, ADS1299_CONFIG3_BIAS_ON));
+    ESP_ERROR_CHECK(ads1299_set_all_channels_gain(&dev1, ADS1299_PGA_GAIN_12));
 
     // 1. Enter RDATAC (Read Data Continuous) mode
     ESP_ERROR_CHECK(ads1299_enable_continuous_read(&dev1));
@@ -120,6 +253,9 @@ extern "C" void app_main(void)
     cont_cfg.ring_buffer_chunks = ADS1299_RING_BUF_SLOTS;  // 8 chunks in ring buffer
     cont_cfg.task_priority = configMAX_PRIORITIES - 2;
     cont_cfg.task_core = 0;
+
+    telemetry_init();
+
     ESP_ERROR_CHECK(ads1299_start_continuous(&dev1, &cont_cfg));
 
     // 3. CRITICAL: Start conversions so the ADC begins pulsing DRDY and triggering interrupts!
