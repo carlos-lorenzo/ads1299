@@ -1,6 +1,6 @@
 [project]
 name = "ads1299"
-version = "0.1.3"
+version = "0.1.4"
 description = "ADS1299 driver for ESP-IDF"
 readme = "README.md"
 authors = [
