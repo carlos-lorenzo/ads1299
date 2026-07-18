@@ -1,0 +1,21 @@
+# .github/workflows/publish.yml
+name: Publish to ESP Component Registry
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Upload component to the registry
+        uses: espressif/upload-components-ci-action@v2
+        with:
+          components: "ads1299-esp: ."
+          namespace: "carlos-lorenzo"
+          api_token: ${{ secrets.IDF_COMPONENT_API_TOKEN }}
+          version: ${{ github.ref_name }}

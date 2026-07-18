@@ -1,8 +1,18 @@
 dependencies:
+  carlos-lorenzo/ads1299-esp:
+    dependencies:
+    - name: idf
+      version: '>=5.3'
+    source:
+      path: ../..
+      type: local
+    version: 0.1.1
   idf:
     source:
       type: idf
     version: 6.0.2
-manifest_hash: 3998e6c66f1def0aa6a6bc59aea51f9cbf53c21f0a5a67f7687b5c3bc56fd44e
+direct_dependencies:
+- carlos-lorenzo/ads1299-esp
+manifest_hash: 452ad9c4d37103055e896f78fb42e27b109962cf65447e3fdedb46f4b4f4977e
 target: esp32s3
 version: 3.0.0

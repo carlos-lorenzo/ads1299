@@ -228,3 +228,13 @@ dmypy.json
 
 # Cython debug symbols
 cython_debug/
+
+# Ignore CLion build folders anywhere in the project
+**/cmake-build-debug-espidf/
+.idea/
+
+# Ignore standard ESP-IDF build folders
+**/build/
+**/managed_components/
+dependencies.lock
+
