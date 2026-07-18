@@ -1,5 +1,5 @@
 # examples/continuous_streaming/main/idf_component.yml
 dependencies:
-  carlos-lorenzo/ads1299-esp:
-    version: "~0.1.0"
+  carlos-lorenzo/ads1299:
+    version: "^0.1.0"
     override_path: "../../../"

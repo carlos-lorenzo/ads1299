@@ -1,0 +1,26 @@
+version: "0.1.2"
+name: "ads1299"
+description: "ADS1299 driver for ESP-IDF"
+url: "https://github.com/carlos-lorenzo/ads1299"
+repository: "https://github.com/carlos-lorenzo/ads1299.git"
+documentation: "https://ads1299.readthedocs.io/"
+license: "MIT"
+tags:
+  - ads1299
+  - eeg
+  - biosignal
+  - spi
+  - adc
+  - eeg-acquisition
+dependencies:
+  idf:
+    version: ">=5.3"
+
+files:
+  exclude:
+    - "**/cmake-build-debug-espidf/**/*"
+    - "**/docs/**/*"
+    - "**/build/**/*"
+    - "**/dist/**/*"
+    - "**/personal_references/**/*"
+    - "**/.venv/**/*"
