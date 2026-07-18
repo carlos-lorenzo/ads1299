@@ -12,7 +12,7 @@ Add the component to an ESP-IDF project:
 
 .. code-block:: console
 
-   idf.py add-dependency "carlos-lorenzo/ads1299-esp^0.1.0"
+   idf.py add-dependency "carlos-lorenzo/ads1299^0.1.0"
 
 The application must initialize the SPI bus before creating and initializing the
 ADS1299 device handle. The driver adds and removes its SPI device internally.

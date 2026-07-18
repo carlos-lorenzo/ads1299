@@ -1,6 +1,6 @@
 # ADS1299 ESP-IDF Driver
 
-[![Component Registry](https://components.espressif.com/components/carlos-lorenzo/ads1299/badge.svg)](https://components.espressif.com/components/carlos-lorenzo/ads1299-esp)
+[![Component Registry](https://components.espressif.com/components/carlos-lorenzo/ads1299/badge.svg)](https://components.espressif.com/components/carlos-lorenzo/ads1299)
 [![Documentation Status](https://readthedocs.org/projects/ads1299/badge/?version=latest)](https://ads1299-esp.readthedocs.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -96,7 +96,7 @@ processing is expensive.
 ## Documentation
 
 Full API reference, generated from the headers, is published at
-[ads1299-esp.readthedocs.io](https://ads1299-esp.readthedocs.io/).
+[ads1299.readthedocs.io](https://ads1299.readthedocs.io/).
 
 ## License
 

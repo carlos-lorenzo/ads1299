@@ -1,10 +1,10 @@
 [project]
-name = "ads1299-esp"
-version = "0.1.0"
-description = "Add your description here"
+name = "ads1299"
+version = "0.1.3"
+description = "ADS1299 driver for ESP-IDF"
 readme = "README.md"
 authors = [
-    { name = "Carlos Lorenzo", email = "clorenzozuniga@gmail.com" }
+    { name = "Carlos Lorenzo-Zúñiga Marí", email = "contact@carloslorenzo.dev" }
 ]
 requires-python = ">=3.13"
 dependencies = [

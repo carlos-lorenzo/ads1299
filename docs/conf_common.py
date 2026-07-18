@@ -18,12 +18,12 @@ version = release
 master_doc = "index"
 languages = ["en"]
 idf_targets = []
-project_slug = "ads1299-esp"
-pdf_file_prefix = "ads1299-esp"
+project_slug = "ads1299"
+pdf_file_prefix = "ads1299"
 pdf_file = ""
 html_zip = ""
 versions_url = ""
-project_homepage = "https://github.com/carlos-lorenzo/ads1299-esp"
+project_homepage = "https://github.com/carlos-lorenzo/ads1299"
 download_url = ""
 latest_branch_name = "main"
 idf_target_title_dict = {}
@@ -41,10 +41,10 @@ html_static_path = ["../_static"]
 templates_path = ["../_templates"]
 exclude_patterns = ["_build", "Thumbs.db", ".DS_Store"]
 
-github_repo = "carlos-lorenzo/ads1299-esp"
+github_repo = "carlos-lorenzo/ads1299"
 html_context = {
     "github_user": "carlos-lorenzo",
-    "github_repo": "ads1299-esp",
+    "github_repo": "ads1299",
 }
 
 
