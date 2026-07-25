@@ -93,15 +93,12 @@ processing is expensive.
   it will need its `task_core` values adjusted to run on a single-core
   target. The driver itself has no such restriction.
 - [`examples/snr`](examples/snr) — computes the SNR of each channel by comparing the inputs being shorted (background noise)
-to the ADS1299's own test signal. It computes the mean square for each and applies the following formula:
-$$
-SNR= 10\log_{10} \Bigg(\frac{E(S^2)}{E(N^2)}\Bigg)
-$$
+to the ADS1299's own test signal.
 
 ## Documentation
 
 Full API reference, generated from the headers, is published at
-[ads1299.readthedocs.io](https://ads1299.readthedocs.io/).
+[ads1299-esp.readthedocs.io](https://ads1299-esp.readthedocs.io/).
 
 ## License
 
