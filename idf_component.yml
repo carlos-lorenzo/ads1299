@@ -24,3 +24,8 @@ files:
     - "**/dist/**/*"
     - "**/personal_references/**/*"
     - "**/.venv/**/*"
+    - "**/__pycache__/**/*"
+    - "**/*.pyc"
+    - "pyproject.toml"
+    - "uv.lock"
+    - "activate_idf.sh"
