@@ -1,4 +1,4 @@
-version: "0.1.4"
+version: "0.1.5"
 name: "ads1299"
 description: "ADS1299 driver for ESP-IDF"
 url: "https://github.com/carlos-lorenzo/ads1299"
