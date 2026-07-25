@@ -92,6 +92,11 @@ processing is expensive.
   tasks to separate cores and targets dual-core parts (tested on ESP32-S3);
   it will need its `task_core` values adjusted to run on a single-core
   target. The driver itself has no such restriction.
+- [`examples/snr`](examples/snr) — computes the SNR of each channel by comparing the inputs being shorted (background noise)
+to the ADS1299's own test signal. It computes the mean square for each and applies the following formula:
+$$
+SNR= 10\log_{10} \Bigg(\frac{E(S^2)}{E(N^2)}\Bigg)
+$$
 
 ## Documentation
 
