@@ -1,7 +1,7 @@
 # ADS1299 ESP-IDF Driver
 
 [![Component Registry](https://components.espressif.com/components/carlos-lorenzo/ads1299/badge.svg)](https://components.espressif.com/components/carlos-lorenzo/ads1299)
-[![Documentation Status](https://readthedocs.org/projects/ads1299/badge/?version=latest)](https://ads1299-esp.readthedocs.io/)
+[![Documentation Status](https://readthedocs.org/projects/ads1299-esp/badge/?version=latest)](https://ads1299-esp.readthedocs.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 An ESP-IDF driver for Texas Instruments' [ADS1299](https://www.ti.com/product/ADS1299)
