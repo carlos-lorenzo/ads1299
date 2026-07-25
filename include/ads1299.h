@@ -405,15 +405,16 @@ esp_err_t ads1299_set_all_channels_gain(ads1299_t *dev, ads1299_pga_gain_t gain)
 uint32_t ads1299_sample_rate_to_hz(ads1299_sample_rate_t rate);
 
 
+
 /**
  * @brief Convert an ADS1299 raw count to microvolts
  *
  * @param[in] signed_count ADS1299 count from ads1299_sample_t
  * @param[in] vref_millivolts ADS1299 vref (usually 4.5V => 4500)
  * @param[in] gain ADS1299 gain (1, 2, 4, 6, 8, 12, 24)
- * @return Sample rate in hertz, or 0 for an invalid value.
+ * @return The corresponding voltage in microvolts
  */
-int32_t ads1299_count_to_microvolts(int32_t signed_count, uint32_t vref_millivolts, uint32_t gain);
+int32_t ads1299_count_to_microvolts(int32_t signed_count, uint32_t vref_millivolts, ads1299_pga_gain_t gain);
 
 #ifdef __cplusplus
 }

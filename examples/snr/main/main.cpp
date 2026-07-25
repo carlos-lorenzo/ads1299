@@ -24,7 +24,8 @@
 // Sampling config
 #define RINGBUF_SIZE_BYTES     (1024 * 16)
 #define DRIVER_TASK_CORE 1
-#define N_SAMPLE_CHUNKS 25 // Number of chunks to be sampled. If chunk duration set to ADS1299_DEFAULT_CHUNK_MS, sample will be 10 * 100ms = 1s long
+#define N_SAMPLE_CHUNKS 10 // Number of chunks to be sampled. If chunk duration set to ADS1299_DEFAULT_CHUNK_MS, sample will be 10 * 100ms = 1s long
+#define CHANNEL_GAIN ADS1299_PGA_GAIN_24
 
 
 // Global State
@@ -63,42 +64,6 @@ void on_chunk(const ads1299_chunk_t *chunk, void *ctx)
 }
 
 
-// void on_chunk(const ads1299_chunk_t *chunk, void *ctx) {
-//     // Defensive check to avoid null pointer dereferencing
-//     if (!chunk || !chunk->samples || chunk->n_samples == 0) {
-//         return;
-//     }
-//
-//     // 1. Correctly log chunk metadata using 64-bit specifiers for timestamps
-//     ESP_LOGI(TAG, "Chunk: %zu samples | Time: %" PRId64 " to %" PRId64 " us | Dropped: %" PRId64,
-//              chunk->n_samples,
-//              chunk->first_timestamp_us,
-//              chunk->last_timestamp_us,
-//              chunk->dropped_count);
-//
-//
-//     // ESP_LOGI(TAG, "Sample[0] Data -> CH1: %s | CH2: %s | CH3: %s",
-//     //      std::bitset<24>(chunk->samples[0].channels[0]).to_string().c_str(),
-//     //      std::bitset<24>(chunk->samples[0].channels[1]).to_string().c_str(),
-//     //      std::bitset<24>(chunk->samples[0].channels[2]).to_string().c_str());
-//     //
-//     // int32_t raw_data = chunk->samples[0].channels[0]; // This is already sign-extended
-//
-//     for (size_t i = 0; i < 8; i++) {
-//
-//         int32_t uv = ads1299_count_to_microvolts(chunk->samples[0].channels[i], 4500, 24);
-//         ESP_LOGI(TAG, "Channel %d: %" PRId32 " uV", i+1, uv);
-//     }
-//
-//
-//     // ESP_LOGI(TAG, "Sample[0] Data -> CH1: %" PRId32 " | CH2: %" PRId32 " | CH3: %" PRId32 " | CH4: %" PRId32 " | CH5: %" PRId32 ,
-//     //           chunk->samples[0].channels[0],
-//     //           chunk->samples[0].channels[1],
-//     //           chunk->samples[0].channels[2],
-//     //           chunk->samples[0].channels[3],
-//     //            chunk->samples[0].channels[4]);
-// }
-
 
 extern "C" void app_main(void) {
 
@@ -130,7 +95,14 @@ extern "C" void app_main(void) {
 
     ESP_ERROR_CHECK(gpio_set_level(ANPWREN_PIN, 1));
 
-
+    gpio_config_t miso_cfg = {
+        .pin_bit_mask = (1ULL << MISO_PIN),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&miso_cfg);
 
     // Wait for analog rails to settle
     vTaskDelay(pdMS_TO_TICKS(500));
@@ -177,19 +149,16 @@ extern "C" void app_main(void) {
     ESP_ERROR_CHECK(ads1299_disable_continuous_read(&dev1));
 
     ESP_ERROR_CHECK(ads1299_write_register(&dev1, ADS1299_REG_CONFIG3, ADS1299_CONFIG3_BIAS_ON));
+    vTaskDelay(pdMS_TO_TICKS(250));
 
     // Shorting the inputs to measure baseline noise
     ESP_ERROR_CHECK(ads1299_write_register(&dev1, ADS1299_REG_CONFIG2, 0xC0));
     for (uint8_t i = 1; i <= 8; i++) {
         ESP_ERROR_CHECK(ads1299_write_register(&dev1, (ADS1299_REG_CH1SET + (i - 1)), 0x01));
     }
-    // ESP_ERROR_CHECK(ads1299_set_all_channels_gain(&dev1, ADS1299_PGA_GAIN_24));
+    ESP_ERROR_CHECK(ads1299_set_all_channels_gain(&dev1, CHANNEL_GAIN));
 
-    // Test Signal Verification (CHnSET = 0x05)
-    // ESP_ERROR_CHECK(ads1299_write_register(&dev1, ADS1299_REG_CONFIG2, 0xD0));
-    // for (uint8_t i = 1; i <= 8; i++) {
-    //     ESP_ERROR_CHECK(ads1299_write_register(&dev1, (ADS1299_REG_CH1SET + (i - 1)), 0x05));
-    // }
+
 
 
     // ADS1299 must be in RDATAC mode to be read
@@ -210,6 +179,7 @@ extern "C" void app_main(void) {
     // CRITICAL: Start conversions so the ADC begins pulsing DRDY and triggering interrupts. RDATAC can be enabled but if it's not started, DRDY (data ready) won't pulse.
     // Similarly, you can call ads1299_stop to stop DRDY from pulsing
     ESP_ERROR_CHECK(ads1299_start(&dev1));
+    vTaskDelay(pdMS_TO_TICKS(25));
 
     std::array<double, ADS1299_NUM_CHANNELS> shorted_sum_squared_uv{};
     uint32_t total_samples = 0;
@@ -225,12 +195,13 @@ extern "C" void app_main(void) {
                     int32_t raw_count = chunk_samples[sample].channels[ch];
 
                     // Convert raw count to microvolts (floating point or int32_t)
-                    double uV = ads1299_count_to_microvolts(raw_count, 4500, 1);
+                    double uV = ads1299_count_to_microvolts(raw_count, 4500, CHANNEL_GAIN);
 
                     shorted_sum_squared_uv[ch] += (uV * uV);
                 }
             }
             total_samples += num_samples;
+
             vRingbufferReturnItem(s_sampling_ringuf, item);
         }
     }
@@ -254,17 +225,22 @@ extern "C" void app_main(void) {
     ESP_ERROR_CHECK(ads1299_disable_continuous_read(&dev1));
 
 
-    // Test Signal
-    /* 9. Test Signal Verification (CHnSET = 0x05) */
+    // Test Signal (2mv Amplitude)
     ESP_ERROR_CHECK(ads1299_write_register(&dev1, ADS1299_REG_CONFIG2, 0xD0));
+    vTaskDelay(pdMS_TO_TICKS(25));
     for (uint8_t i = 1; i <= 8; i++) {
         ESP_ERROR_CHECK(ads1299_write_register(&dev1, (ADS1299_REG_CH1SET + (i - 1)), 0x05));
     }
+    vTaskDelay(pdMS_TO_TICKS(25));
+
+    ESP_ERROR_CHECK(ads1299_set_all_channels_gain(&dev1, CHANNEL_GAIN));
 
     // ADS1299 must be in RDATAC mode to be read
     ESP_ERROR_CHECK(ads1299_enable_continuous_read(&dev1));
 
+
     ESP_ERROR_CHECK(ads1299_start(&dev1));
+    vTaskDelay(pdMS_TO_TICKS(25));
 
     std::array<double, ADS1299_NUM_CHANNELS> signal_sum_squared_uv{};
     total_samples = 0;
@@ -280,7 +256,7 @@ extern "C" void app_main(void) {
                     int32_t raw_count = chunk_samples[sample].channels[ch];
 
                     // Convert raw count to microvolts (floating point or int32_t)
-                    double uV = ads1299_count_to_microvolts(raw_count, 4500, 1);
+                    double uV = ads1299_count_to_microvolts(raw_count, 4500, CHANNEL_GAIN);
 
                     signal_sum_squared_uv[ch] += (uV * uV);
                 }
@@ -289,7 +265,7 @@ extern "C" void app_main(void) {
             vRingbufferReturnItem(s_sampling_ringuf, item);
         }
     }
-
+    vTaskDelay(pdMS_TO_TICKS(50));
     ESP_ERROR_CHECK(ads1299_stop(&dev1));
     std::array<double, ADS1299_NUM_CHANNELS> signal_mean_squared_uv{};
     // Print RMS Noise in uV
@@ -318,8 +294,5 @@ extern "C" void app_main(void) {
             ESP_LOGI(TAG, "CH%d SNR: %.2f | SNR db: %.2f", ch + 1, channel_snr[ch], channel_snr_db[ch]);
         }
     }
-
-
-    for (;;) {}
 
 }

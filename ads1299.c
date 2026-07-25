@@ -236,8 +236,8 @@ esp_err_t ads1299_init(ads1299_t *dev)
         .mode = 1,
         .clock_speed_hz = 4 * 1000 * 1000,
         .spics_io_num = dev->config.cs_pin,
-        .cs_ena_pretrans = 2,
-        .cs_ena_posttrans = 4,
+        .cs_ena_pretrans = 4,
+        .cs_ena_posttrans = 8,
         .queue_size = 25,
         .post_cb = NULL /* Set dynamically during continuous start */
     };
@@ -281,10 +281,11 @@ esp_err_t ads1299_init(ads1299_t *dev)
 
     // uint8_t dev_id = 0;
     int attempts;
-    for (attempts = 1; attempts <= 15; attempts++) {
+    for (attempts = 1; attempts <= 50; attempts++) {
         ESP_RETURN_ON_ERROR(ads1299_read_register(dev, ADS1299_REG_ID, &dev_id), TAG, "Read ID failed");
         if ((dev_id & 0x1F) != 0x00) break;
-        vTaskDelay(pdMS_TO_TICKS(5));
+        // vTaskDelay(pdMS_TO_TICKS(5));
+        esp_rom_delay_us(5000);
     }
     ESP_LOGI(TAG, "Hardware Device ID: 0x%02X after %d attempt(s)", dev_id, attempts);
 
@@ -815,6 +816,7 @@ esp_err_t ads1299_start_continuous(ads1299_t  *dev, const ads1299_continuous_con
     ctx->dma_buf = heap_caps_malloc(ADS1299_FRAME_SIZE, MALLOC_CAP_DMA);
     if (!ctx->dma_buf) goto fail;
 
+
     /* ── Allocate ring buffer ────────────────────────────────────────── */
     esp_err_t err = ads1299_chunkring_init(&ctx->ring, ring_chunks, chunk_samples);
     if (err != ESP_OK) goto fail;
@@ -936,8 +938,8 @@ esp_err_t ads1299_stop_continuous(ads1299_t *dev)
         .mode             = 1,
         .clock_speed_hz   = 4 * 1000 * 1000,
         .spics_io_num     = dev->config.cs_pin,
-        .cs_ena_pretrans  = 2,
-        .cs_ena_posttrans = 4,
+        .cs_ena_pretrans  = 4,
+        .cs_ena_posttrans = 8,
         .queue_size       = 1,
         .post_cb          = NULL,
     };
@@ -1057,7 +1059,21 @@ uint32_t ads1299_sample_rate_to_hz(ads1299_sample_rate_t rate)
     }
 }
 
-int32_t ads1299_count_to_microvolts(int32_t signed_count, uint32_t vref_millivolts, uint32_t gain) {
+
+int32_t ads1299_count_to_microvolts(int32_t signed_count, uint32_t vref_millivolts, ads1299_pga_gain_t gain) {
+
+    switch (gain) {
+        case ADS1299_PGA_GAIN_1: gain = 1; break;
+        case ADS1299_PGA_GAIN_2: gain = 2; break;
+        case ADS1299_PGA_GAIN_4: gain = 4; break;
+        case ADS1299_PGA_GAIN_6: gain = 6; break;
+        case ADS1299_PGA_GAIN_8: gain = 8; break;
+        case ADS1299_PGA_GAIN_12: gain = 12; break;
+        case ADS1299_PGA_GAIN_24: gain = 24; break;
+        default:
+            ESP_LOGE(TAG, "Invalid gain value: %d", gain);
+            return 0; // or handle error as appropriate
+    }
     // 1. Calculate the denominator: Gain * (2^23 - 1)
     // For 24-bit signed data, max positive range is 0x7FFFFF (8,388,607)
     int64_t denominator = (int64_t)gain * 8388607;
