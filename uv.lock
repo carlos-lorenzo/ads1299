@@ -16,7 +16,7 @@ wheels = [
 
 [[package]]
 name = "ads1299"
-version = "0.1.5"
+version = "0.1.6"
 source = { editable = "." }
 dependencies = [
     { name = "breathe" },
