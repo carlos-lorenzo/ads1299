@@ -6,7 +6,7 @@ dependencies:
     source:
       path: ../..
       type: local
-    version: 0.1.4
+    version: 0.1.6
   idf:
     source:
       type: idf

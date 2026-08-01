@@ -81,7 +81,7 @@ void telemetry_init()
 {
     // 1. Install the explicit USB Serial/JTAG driver for raw binary output
     usb_serial_jtag_driver_config_t usb_config = {
-        .tx_buffer_size = 4096, // Generous TX buffer for high-speed streaming
+        .tx_buffer_size = 4096 * 4, // Generous TX buffer for high-speed streaming
         .rx_buffer_size = 256   // Minimal RX buffer (we are mostly transmitting)
     };
 
@@ -211,6 +211,7 @@ extern "C" [[noreturn]] void app_main(void)
     // Run your desired configs (gain, bias, shorting inputs to srb...)
     ESP_ERROR_CHECK(ads1299_write_register(&dev1, ADS1299_REG_MISC1, ADS1299_MISC1_SRB1_ON));
     ESP_ERROR_CHECK(ads1299_write_register(&dev1, ADS1299_REG_CONFIG3, ADS1299_CONFIG3_BIAS_ON));
+    ESP_ERROR_CHECK(ads1299_write_register(&dev1, ADS1299_REG_BIAS_SENSP, 0xFF));
     ESP_ERROR_CHECK(ads1299_set_all_channels_gain(&dev1, ADS1299_PGA_GAIN_24));
 
 
