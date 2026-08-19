@@ -52,6 +52,8 @@ void on_chunk(const ads1299_chunk_t *chunk, void *ctx)
         return;
     }
 
+    // ESP_LOGI(TAG, "Dropped count: %d | Overflow count: %d", chunk->dropped_count, chunk->overflow_count);
+
     // Cast the acquired memory pointer for sequential writing
     auto *write_ptr = static_cast<uint8_t *>(frame_ptr);
 
@@ -142,7 +144,6 @@ extern "C" void app_main(void) {
         abort();
     }
 
-    size_t item_size;
 
 
     // ADS1299 must be in SDATAC mode to be configured
@@ -181,10 +182,14 @@ extern "C" void app_main(void) {
     ESP_ERROR_CHECK(ads1299_start(&dev1));
     vTaskDelay(pdMS_TO_TICKS(25));
 
-    std::array<double, ADS1299_NUM_CHANNELS> shorted_sum_squared_uv{};
-    uint32_t total_samples = 0;
+
+    // Shorted Inputs (Noise Floor)
+    std::array<double, ADS1299_NUM_CHANNELS> shorted_sum_uv{};
+    std::array<double, ADS1299_NUM_CHANNELS> shorted_sum_sq_uv{};
+    size_t total_shorted_samples = 0;
 
     for (int n_chunk = 0; n_chunk < N_SAMPLE_CHUNKS; n_chunk++) {
+        size_t item_size = 0;
         void *item = xRingbufferReceive(s_sampling_ringuf, &item_size, portMAX_DELAY);
         if (item != nullptr) {
             auto chunk_samples = static_cast<ads1299_sample_t *>(item);
@@ -193,32 +198,41 @@ extern "C" void app_main(void) {
             for (size_t sample = 0; sample < num_samples; sample++) {
                 for (int ch = 0; ch < ADS1299_NUM_CHANNELS; ch++) {
                     int32_t raw_count = chunk_samples[sample].channels[ch];
-
-                    // Convert raw count to microvolts (floating point or int32_t)
                     double uV = ads1299_count_to_microvolts(raw_count, 4500, CHANNEL_GAIN);
 
-                    shorted_sum_squared_uv[ch] += (uV * uV);
+                    shorted_sum_uv[ch] += uV;
+                    shorted_sum_sq_uv[ch] += (uV * uV);
                 }
             }
-            total_samples += num_samples;
-
+            total_shorted_samples += num_samples;
             vRingbufferReturnItem(s_sampling_ringuf, item);
         }
     }
 
-    // Print RMS Noise in uV
-    ESP_LOGI(TAG, "Shorted Inputs");
-    std::array<double, ADS1299_NUM_CHANNELS> shorted_mean_squared_uv{};
-    if (total_samples > 0) {
-        for (int ch = 0; ch < ADS1299_NUM_CHANNELS; ch++) {
-            double mean_square_uv = shorted_sum_squared_uv[ch] / total_samples;
-            double rms_uv = sqrt(mean_square_uv);
-            shorted_mean_squared_uv[ch] = mean_square_uv;
+    // Compute & Log True AC Noise Floor
+    ESP_LOGI(TAG, "Shorted Inputs (AC Noise Floor)");
+    std::array<double, ADS1299_NUM_CHANNELS> ac_noise_var_uv{};
+    std::array<double, ADS1299_NUM_CHANNELS> ac_noise_rms_uv{};
 
-            ESP_LOGI(TAG, "CH%d - Mean Square: %.2f uV^2 | RMS Noise: %.2f uV",
-                     ch + 1, mean_square_uv, rms_uv);
+    if (total_shorted_samples > 0) {
+        for (int ch = 0; ch < ADS1299_NUM_CHANNELS; ch++) {
+            double dc_mean = shorted_sum_uv[ch] / total_shorted_samples;
+            double total_mean_sq = shorted_sum_sq_uv[ch] / total_shorted_samples;
+
+            // True AC Variance = E[X^2] - (E[X])^2
+            double variance = total_mean_sq - (dc_mean * dc_mean);
+            if (variance < 0.0) variance = 0.0; // Protection against floating-point precision error
+
+            ac_noise_var_uv[ch] = variance;
+            ac_noise_rms_uv[ch] = sqrt(variance);
+
+            ESP_LOGI(TAG, "CH%d - DC Offset: %.2f uV | AC Noise RMS: %.3f uV_rms (Var: %.4f uV^2)",
+                     ch + 1, dc_mean, ac_noise_rms_uv[ch], variance);
         }
     }
+
+
+
 
     ESP_ERROR_CHECK(ads1299_stop(&dev1));
 
@@ -242,10 +256,13 @@ extern "C" void app_main(void) {
     ESP_ERROR_CHECK(ads1299_start(&dev1));
     vTaskDelay(pdMS_TO_TICKS(25));
 
-    std::array<double, ADS1299_NUM_CHANNELS> signal_sum_squared_uv{};
-    total_samples = 0;
+    // Test Signal
+    std::array<double, ADS1299_NUM_CHANNELS> signal_sum_uv{};
+    std::array<double, ADS1299_NUM_CHANNELS> signal_sum_sq_uv{};
+    size_t total_signal_samples = 0;
 
     for (int n_chunk = 0; n_chunk < N_SAMPLE_CHUNKS; n_chunk++) {
+        size_t item_size = 0;
         void *item = xRingbufferReceive(s_sampling_ringuf, &item_size, portMAX_DELAY);
         if (item != nullptr) {
             auto chunk_samples = static_cast<ads1299_sample_t *>(item);
@@ -254,44 +271,60 @@ extern "C" void app_main(void) {
             for (size_t sample = 0; sample < num_samples; sample++) {
                 for (int ch = 0; ch < ADS1299_NUM_CHANNELS; ch++) {
                     int32_t raw_count = chunk_samples[sample].channels[ch];
-
-                    // Convert raw count to microvolts (floating point or int32_t)
                     double uV = ads1299_count_to_microvolts(raw_count, 4500, CHANNEL_GAIN);
 
-                    signal_sum_squared_uv[ch] += (uV * uV);
+                    signal_sum_uv[ch] += uV;
+                    signal_sum_sq_uv[ch] += (uV * uV);
                 }
             }
-            total_samples += num_samples;
+            total_signal_samples += num_samples;
             vRingbufferReturnItem(s_sampling_ringuf, item);
         }
     }
+
     vTaskDelay(pdMS_TO_TICKS(50));
     ESP_ERROR_CHECK(ads1299_stop(&dev1));
-    std::array<double, ADS1299_NUM_CHANNELS> signal_mean_squared_uv{};
-    // Print RMS Noise in uV
-    ESP_LOGI(TAG, "Test Signal");
-    if (total_samples > 0) {
-        for (int ch = 0; ch < ADS1299_NUM_CHANNELS; ch++) {
-            double mean_square_uv = signal_sum_squared_uv[ch] / total_samples;
-            signal_mean_squared_uv[ch] = mean_square_uv;
-            double rms_uv = sqrt(mean_square_uv);
 
-            ESP_LOGI(TAG, "CH%d - Mean Square: %.2f uV^2 | RMS Noise: %.2f uV",
-                     ch + 1, mean_square_uv, rms_uv);
+    // Compute & Log Test Signal AC RMS Power
+    ESP_LOGI(TAG, "Test Signal Evaluation");
+    std::array<double, ADS1299_NUM_CHANNELS> signal_ac_var_uv{};
+    std::array<double, ADS1299_NUM_CHANNELS> signal_ac_rms_uv{};
+
+    if (total_signal_samples > 0) {
+        for (int ch = 0; ch < ADS1299_NUM_CHANNELS; ch++) {
+            double dc_mean = signal_sum_uv[ch] / total_signal_samples;
+            double total_mean_sq = signal_sum_sq_uv[ch] / total_signal_samples;
+
+            // True AC Signal Variance = E[X^2] - (E[X])^2
+            double variance = total_mean_sq - (dc_mean * dc_mean);
+            if (variance < 0.0) variance = 0.0;
+
+            signal_ac_var_uv[ch] = variance;
+            signal_ac_rms_uv[ch] = sqrt(variance);
+
+            ESP_LOGI(TAG, "CH%d - Signal DC Offset: %.2f uV | Signal AC RMS: %.2f uV_rms",
+                     ch + 1, dc_mean, signal_ac_rms_uv[ch]);
         }
     }
 
-
-    // Compute SNR
-    ESP_LOGI(TAG, "Computed SNR");
-    std::array<double, ADS1299_NUM_CHANNELS> channel_snr{};
-    std::array<double, ADS1299_NUM_CHANNELS> channel_snr_db{};
-    if (total_samples > 0) {
+    // ==========================================
+    // 3. COMPUTE TRUE SNR
+    // ==========================================
+    ESP_LOGI(TAG, "Computed True SNR");
+    if (total_shorted_samples > 0 && total_signal_samples > 0) {
         for (int ch = 0; ch < ADS1299_NUM_CHANNELS; ch++) {
-            channel_snr[ch] = signal_mean_squared_uv[ch] / shorted_mean_squared_uv[ch];
-            channel_snr_db[ch] = 10 * log10(channel_snr[ch]);
+            if (ac_noise_var_uv[ch] > 0.0) {
+                // Power Ratio SNR = Signal AC Variance / Noise AC Variance
+                double snr_ratio = signal_ac_var_uv[ch] / ac_noise_var_uv[ch];
 
-            ESP_LOGI(TAG, "CH%d SNR: %.2f | SNR db: %.2f", ch + 1, channel_snr[ch], channel_snr_db[ch]);
+                // Decibel SNR = 10 * log10(Power Ratio) OR 20 * log10(Voltage Ratio)
+                double snr_db = 10.0 * log10(snr_ratio);
+
+                ESP_LOGI(TAG, "CH%d - True SNR Ratio: %.2f | SNR dB: %.2f dB",
+                         ch + 1, snr_ratio, snr_db);
+            } else {
+                ESP_LOGW(TAG, "CH%d - Noise variance was 0, cannot compute SNR", ch + 1);
+            }
         }
     }
 

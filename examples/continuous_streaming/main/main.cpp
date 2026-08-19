@@ -212,6 +212,9 @@ extern "C" [[noreturn]] void app_main(void)
     ESP_ERROR_CHECK(ads1299_write_register(&dev1, ADS1299_REG_MISC1, ADS1299_MISC1_SRB1_ON));
     ESP_ERROR_CHECK(ads1299_write_register(&dev1, ADS1299_REG_CONFIG3, ADS1299_CONFIG3_BIAS_ON));
     ESP_ERROR_CHECK(ads1299_write_register(&dev1, ADS1299_REG_BIAS_SENSP, 0xFF));
+
+    vTaskDelay(pdMS_TO_TICKS(25));
+
     ESP_ERROR_CHECK(ads1299_set_all_channels_gain(&dev1, ADS1299_PGA_GAIN_24));
 
 
