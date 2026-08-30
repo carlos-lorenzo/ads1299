@@ -40,6 +40,8 @@
 #define FRAME_SYNC_1           0x55
 
 
+#define CHANNEL_GAIN ADS1299_PGA_GAIN_24
+#define SAMPLE_RATE ADS1299_DR_250SPS
 
 /**
  * @brief Binary telemetry frame header
@@ -199,7 +201,7 @@ extern "C" [[noreturn]] void app_main(void)
     cfg1.drdy_pin = DRDY_PIN;
     cfg1.start_pin = START_PIN;
     cfg1.reset_pin = RESET_PIN;
-    cfg1.sample_rate = ADS1299_DR_250SPS;
+    cfg1.sample_rate = SAMPLE_RATE;
 
     auto dev1 = ads1299_create(&cfg1);
 
@@ -208,14 +210,14 @@ extern "C" [[noreturn]] void app_main(void)
     // ADS1299 must be in SDATAC mode to be configured
     ESP_ERROR_CHECK(ads1299_disable_continuous_read(&dev1));
 
-    // Run your desired configs (gain, bias, shorting inputs to srb...)
-    ESP_ERROR_CHECK(ads1299_write_register(&dev1, ADS1299_REG_MISC1, ADS1299_MISC1_SRB1_ON));
-    ESP_ERROR_CHECK(ads1299_write_register(&dev1, ADS1299_REG_CONFIG3, ADS1299_CONFIG3_BIAS_ON));
-    ESP_ERROR_CHECK(ads1299_write_register(&dev1, ADS1299_REG_BIAS_SENSP, 0xFF));
+    // Run your desired configs using the safe masked-register helpers.
+    ESP_ERROR_CHECK(ads1299_set_srb1(&dev1, true));
+    ESP_ERROR_CHECK(ads1299_set_bias_enabled(&dev1, true));
+    ESP_ERROR_CHECK(ads1299_set_bias_sense(&dev1, 1, true, true));
 
     vTaskDelay(pdMS_TO_TICKS(25));
 
-    ESP_ERROR_CHECK(ads1299_set_all_channels_gain(&dev1, ADS1299_PGA_GAIN_24));
+    ESP_ERROR_CHECK(ads1299_set_all_channels_gain(&dev1, CHANNEL_GAIN));
 
 
     // ADS1299 must be in RDATAC mode be to read

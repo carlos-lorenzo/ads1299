@@ -1,36 +1,53 @@
 # ADS1299 Continuous Streaming Example
 
-This example demonstrates how to perform continuous, high-speed data acquisition from the ADS1299 and stream the raw samples as binary frames over the ESP32's native USB Serial/JTAG interface.
+This example demonstrates how to configure the ADS1299 with the safe masked-register API and stream sample chunks over the ESP32's native USB Serial/JTAG interface.
 
-## How It Works
+## What it does
 
-To achieve high throughput without dropping samples, the application utilizes a dual-core architecture and Inter-Process Communication (IPC):
+- Initializes the ADS1299 with a typical 250 SPS configuration.
+- Enables SRB1 and bias routing using the high-level helper API instead of raw byte writes.
+- Applies a uniform PGA gain to all channels with `ads1299_set_all_channels_gain()`.
+- Enters RDATAC mode, then starts continuous acquisition.
+- Packages each chunk into a binary frame and sends it over the USB device endpoint for downstream capture.
 
-1. **Acquisition (Core 0):** The ADS1299 driver continuously reads data via SPI. When a chunk of samples is ready, it is wrapped in a custom binary header, checksummed, and pushed to a FreeRTOS ring buffer.
-2. **Telemetry Streaming (Core 1):** A dedicated task constantly drains the ring buffer and writes the raw bytes directly to the USB hardware FIFO.
+## How it works
 
-Standard ESP-IDF logging is silenced during execution to prevent ASCII log text from corrupting the raw binary stream.
+The example uses a dual-core pattern:
 
-### Binary Frame Format
+1. Core 0 handles SPI acquisition and the driver's chunk callback.
+2. Core 1 drains the ring buffer and writes raw bytes to the USB Serial/JTAG TX FIFO.
 
-Data is streamed out of the ESP32 in discrete binary packets. If you are writing a PC-side script (e.g., in Python) to read this data, parse the incoming byte stream using the following structure:
+This keeps the acquisition path fast and avoids mixing ASCII log output into the binary stream.
 
-*   **Header (8 bytes)**
-    *   `Sync 0`: `0xAA` (1 byte)
-    *   `Sync 1`: `0x55` (1 byte)
-    *   `Length`: Payload length in bytes (uint16_t, little-endian)
-    *   `Sequence`: Monotonically increasing chunk number (uint32_t, little-endian)
-*   **Payload (Variable)**
-    *   An array of raw `ads1299_sample_t` structs matching the `Length` specified in the header.
-*   **Checksum (1 byte)**
-    *   A simple XOR checksum of all bytes within the **Payload** section.
+## Binary frame format
 
-## Quick Start
+Each output frame is:
 
-The hardware setup requires standard SPI connections (MISO, MOSI, SCLK) alongside ADS1299 control pins (CS1, DRDY, START, RESET) and power management (ANPWREN). Ensure your ESP32 target matches the definitions at the top of `main.cpp`.
+- Header (8 bytes)
+  - `sync[0] = 0xAA`
+  - `sync[1] = 0x55`
+  - `length` = payload length in bytes
+  - `chunk_seq` = monotonic sequence number
+- Payload = `ads1299_sample_t` objects from a driver chunk
+- Checksum = simple XOR over the payload bytes
 
-To run the example, navigate to this directory and build the project:
+## Safe configuration convention used here
+
+This example intentionally uses the new masked-update convention instead of direct `write_register()` calls for bitfields:
+
+```c
+ESP_ERROR_CHECK(ads1299_set_srb1(&dev1, true));
+ESP_ERROR_CHECK(ads1299_set_bias_enabled(&dev1, true));
+ESP_ERROR_CHECK(ads1299_set_all_channels_gain(&dev1, ADS1299_PGA_GAIN_24));
+```
+
+The driver enforces `RDATAC` state checks and preserves unrelated bits in each register.
+
+## Quick start
 
 ```console
 idf.py set-target esp32s3
 idf.py build flash
+```
+
+The pin mapping and hardware wiring remain in `main.cpp`, and the example assumes the ADS1299 analog rail is enabled before SPI traffic begins.

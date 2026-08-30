@@ -1,42 +1,46 @@
 # ADS1299 SNR Measurement Example
 
-This example computes the Signal-to-Noise Ratio (SNR) for all 8 channels of the ADS1299 by comparing the internal baseline noise (shorted inputs) against the internal test signal.
+This example measures the per-channel noise floor and compares it with the ADS1299's internal test signal to estimate signal-to-noise ratio (SNR).
 
-## How It Works
+## What it does
 
-The example utilizes the continuous acquisition driver and cross-core IPC (Inter-Process Communication) to gather sample chunks. It runs a simple, two-step procedure:
+- Configures the ADS1299 for a low-noise shorted-input baseline measurement.
+- Reconfigures CONFIG2 to enable the internal test signal.
+- Applies uniform gain to all channels with the driver helper API.
+- Captures a fixed number of chunks from the ring buffer.
+- Computes AC RMS noise and signal power per channel and logs the resulting SNR.
 
-1. **Noise Measurement:** Inputs are internally shorted, and the true AC RMS noise floor (excluding static DC offset) is calculated over a 1-second period.
-2. **Signal Measurement:** The internal test signal is enabled, and its AC signal power (variance) is measured over another 1-second period.
+## Procedure
 
-### Computed Metrics
+The example runs two successive measurements:
 
-To isolate true AC noise and signal components from internal silicon DC offset ($V_{OS}$), the collected voltage samples ($v_i$) over $N$ total samples are used to calculate:
+1. Shorted-input measurement determines the baseline noise floor.
+2. Internal test-signal measurement determines the signal power.
 
-**DC Mean (Offset)**
-$$\bar{v} = \frac{1}{N} \sum_{i=1}^{N} v_i$$
+For each channel, it calculates:
 
-**Mean Square (Total Power)**
-$$E[v^2] = \frac{1}{N} \sum_{i=1}^{N} v_i^2$$
+- DC offset = mean of the sample set
+- AC variance = $E[x^2] - E[x]^2$
+- AC RMS = $\sqrt{variance}$
+- SNR = signal variance / noise variance, reported in dB
 
-**AC Variance (AC Power)**
-$$\sigma^2 = \text{Var}(v) = E[v^2] - \bar{v}^2$$
+## Safe configuration pattern used here
 
-**AC Root Mean Square (RMS)**
-$$RMS_{AC} = \sqrt{\sigma^2}$$
+The example uses the new API conventions instead of manually packing raw register values:
 
-**Signal-to-Noise Ratio (SNR)**
-$$SNR = \frac{\sigma^2_{signal}}{\sigma^2_{noise}}$$
+```c
+ESP_ERROR_CHECK(ads1299_set_bias_enabled(&dev1, true));
+ESP_ERROR_CHECK(ads1299_set_all_channels_gain(&dev1, CHANNEL_GAIN));
+ESP_ERROR_CHECK(ads1299_set_all_channels_mux(&dev1, ADS1299_INPUT_SHORTED));
+```
 
-**SNR in Decibels (dB)**
-$$SNR_{dB} = 10 \log_{10}(SNR)$$
+The device is returned to SDATAC before register configuration changes, and the driver rejects WREG writes while RDATAC is active.
 
-## Quick Start
-
-The hardware setup requires standard SPI connections (MISO, MOSI, SCLK) alongside ADS1299 control pins (CS1, DRDY, START, RESET) and power management (ANPWREN). Ensure your ESP32 target matches the definitions at the top of `main.cpp`.
-
-To run the example, navigate to this directory and execute:
+## Quick start
 
 ```console
 idf.py set-target esp32s3
 idf.py build flash monitor
+```
+
+The example expects the ESP32 SPI and ADS1299 control pins to match the constants defined at the top of `main.cpp`.
