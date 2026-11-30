@@ -13,7 +13,7 @@ DOXYGEN_XML = DOCS_ROOT / "xml"
 
 project = "ADS1299 ESP-IDF Driver"
 author = "Carlos Lorenzo"
-release = "0.1.0"
+release = "0.3.0"
 version = release
 master_doc = "index"
 languages = ["en"]

@@ -1,4 +1,4 @@
-version: "0.2.0"
+version: "0.3.0"
 name: "ads1299"
 description: "ADS1299 driver for ESP-IDF"
 url: "https://github.com/carlos-lorenzo/ads1299"
@@ -29,3 +29,4 @@ files:
     - "pyproject.toml"
     - "uv.lock"
     - "activate_idf.sh"
+    - "tests/**/*"

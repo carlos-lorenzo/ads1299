@@ -33,7 +33,7 @@ your application only ever sees `ads1299_sample_t`.
 ## Installation
 
 ```console
-idf.py add-dependency "carlos-lorenzo/ads1299^0.1.0"
+idf.py add-dependency "carlos-lorenzo/ads1299^0.3.0"
 ```
 
 The application is responsible for initializing the SPI bus
@@ -64,10 +64,12 @@ ESP_ERROR_CHECK(ads1299_set_all_channels_mux(&dev, ADS1299_INPUT_NORMAL));
 ESP_ERROR_CHECK(ads1299_set_all_channels_powerdown(&dev, false));
 ```
 
-`ads1299_init()` runs the full power-up sequence (hardware reset, device ID
-check, baseline short and test-signal verification) and leaves the device
-ready to stream. The configuration helpers preserve unrelated bits in a
-register and reject writes while the device is in RDATAC/streaming mode.
+`ads1299_init()` runs the reset sequence, verifies the device ID, applies
+baseline configuration (`CONFIG1`–`CONFIG3` and `CH1SET`–`CH8SET`), and leaves
+the device ready for configuration or streaming. Call `ads1299_self_test()`
+whenever you want to run an on-demand shorted-input and internal test-signal
+verification. The configuration helpers preserve unrelated bits in a register
+and reject writes while the device is in RDATAC/streaming mode.
 
 ## Continuous acquisition
 
@@ -109,6 +111,17 @@ processing is expensive.
 - [`examples/wifi_streaming`](examples/wifi_streaming) — configures the ADS1299,
   streams raw ADC data over UDP/Wi-Fi, and demonstrates how to fan out the
   driver's chunk callback into a network transport.
+
+## Testing
+
+Run the host-side unit test suite (no hardware required) before pushing or
+tagging a release:
+
+```console
+cmake -S tests -B tests/build
+cmake --build tests/build
+ctest --test-dir tests/build --output-on-failure
+```
 
 ## Documentation
 
