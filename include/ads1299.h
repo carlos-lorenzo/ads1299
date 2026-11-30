@@ -22,7 +22,6 @@ extern "C" {
 #include "driver/spi_master.h"
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/ringbuf.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
@@ -55,7 +54,7 @@ typedef struct {
     int64_t first_timestamp_us;                  /**< Timestamp of the first sample. */
     int64_t last_timestamp_us;                   /**< Timestamp of the last sample. */
     int64_t dropped_count;                       /**< Total number of samples dropped by the driver. */
-    int64_t overflow_count;                      /**< Total number of ring or DMA overflows. */
+    int64_t overflow_count;                      /**< Total number of chunk ring overflows. */
 } ads1299_chunk_t;
 
 /**
@@ -73,6 +72,8 @@ typedef void (*ads1299_chunk_cb_t)(const ads1299_chunk_t *chunk, void *ctx);
 /**
  * @brief Called when the continuous-acquisition task sees a recoverable error.
  *
+ * The callback runs from the driver's handler task, not from ISR context.
+ *
  * @param[in] err ESP-IDF error code.
  * @param[in] ctx User context pointer from ads1299_continuous_config_t.
  */
@@ -89,9 +90,10 @@ typedef struct {
     spi_host_device_t spi_host;                  /**< SPI host, usually SPI2_HOST or SPI3_HOST. */
     gpio_num_t cs_pin;                           /**< Chip select pin, active low. */
     gpio_num_t drdy_pin;                         /**< Data-ready pin, active low falling edge. */
-    gpio_num_t reset_pin;                        /**< Hardware reset pin, active low. */
-    gpio_num_t start_pin;                        /**< Conversion start pin. */
+    gpio_num_t reset_pin;                        /**< Hardware reset pin, active low (or GPIO_NUM_NC to use SPI RESET). */
+    gpio_num_t start_pin;                        /**< Conversion start pin (or GPIO_NUM_NC to use SPI START/STOP). */
     ads1299_sample_rate_t sample_rate;           /**< Initial ADS1299 output data rate. */
+    int spi_clock_hz;                            /**< SPI clock in Hz; 0 selects ADS1299_DEFAULT_SPI_CLOCK_HZ. */
 } ads1299_config_t;
 
 /**
@@ -104,26 +106,12 @@ typedef struct {
     ads1299_chunk_cb_t on_chunk;                 /**< Required callback for completed chunks. */
     ads1299_error_cb_t on_error;                 /**< Optional callback for recoverable errors. */
     void *ctx;                                   /**< User context passed to callbacks. */
-    uint32_t chunk_duration_ms;                  /**< Chunk length in milliseconds. */
+    uint32_t chunk_duration_ms;                  /**< Chunk length in milliseconds; 0 selects ADS1299_DEFAULT_CHUNK_MS. */
     uint32_t ring_buffer_chunks;                 /**< Chunk slots; 0 selects ADS1299_RING_BUF_SLOTS. */
-    UBaseType_t task_priority;                   /**< FreeRTOS priority for the handler task. */
+    UBaseType_t task_priority;                   /**< FreeRTOS priority for the handler task; 0 selects a safe default. */
     BaseType_t task_core;                        /**< FreeRTOS core affinity for the handler task. */
+    uint32_t task_stack_size;                    /**< Stack size in bytes for the handler task; 0 selects ADS1299_DEFAULT_TASK_STACK_SIZE. */
 } ads1299_continuous_config_t;
-
-/**
- * @brief Internal single-producer single-consumer chunk ring.
- *
- * This type is exposed only because the public handle is stack-allocatable.
- * Applications should not access it directly.
- */
-typedef struct {
-    ads1299_sample_t *buf;                       /**< Flat array of capacity * chunk_samples entries. */
-    uint32_t capacity;                           /**< Total slot count; power of two and at least 2. */
-    uint32_t chunk_samples;                      /**< Samples per chunk slot. */
-    uint32_t mask;                               /**< capacity - 1, used for modulo indexing. */
-    volatile uint32_t head;                      /**< Next write slot index. */
-    volatile uint32_t tail;                      /**< Next read slot index. */
-} ads1299_chunkring_t;
 
 /**
  * @brief Opaque continuous-mode context.
@@ -330,10 +318,11 @@ esp_err_t ads1299_enable_continuous_read(ads1299_t *dev);
 esp_err_t ads1299_disable_continuous_read(ads1299_t *dev);
 
 /**
- * @brief Begin DMA-driven continuous acquisition.
+ * @brief Begin continuous acquisition.
  *
- * The driver allocates DMA buffers and chunk storage, installs the DRDY ISR,
- * starts a handler task, and calls on_chunk as chunks complete.
+ * The driver allocates aligned SPI transfer and chunk-ring storage, installs
+ * the DRDY ISR, starts a high-priority acquisition task and a handler task,
+ * and calls on_chunk as chunks complete.
  *
  * @param[in,out] dev Device handle.
  * @param[in] cfg Continuous-acquisition configuration.
@@ -359,14 +348,23 @@ esp_err_t ads1299_stop_continuous(ads1299_t *dev);
 bool ads1299_is_running(const ads1299_t *dev);
 
 /**
- * @brief Get the driver-owned FreeRTOS ring buffer handle.
+ * @brief Run an on-demand shorted-input and internal test-signal verification.
  *
- * The returned handle is owned by the driver. Applications must not delete it.
+ * Temporarily configures all channels to shorted input, captures one sample,
+ * then enables the internal test signal and captures one sample, before
+ * stopping conversions and restoring normal channel settings (0x00).
  *
- * @param[in] dev Device handle.
- * @return Ring buffer handle, or NULL when continuous mode is inactive.
+ * @note The device must be initialized, not actively streaming via
+ * ads1299_start_continuous(), and in SDATAC mode.
+ *
+ * @param[in,out] dev          Device handle.
+ * @param[out]    short_sample Optional output for the shorted-input sample (may be NULL).
+ * @param[out]    test_sample  Optional output for the test-signal sample (may be NULL).
+ * @return ESP_OK on success, ESP_ERR_TIMEOUT if DRDY does not toggle, or another error code.
  */
-RingbufHandle_t ads1299_get_ring_buffer(const ads1299_t *dev);
+esp_err_t ads1299_self_test(ads1299_t *dev,
+                            ads1299_sample_t *short_sample,
+                            ads1299_sample_t *test_sample);
 
 /**
  * @brief Parse a raw ADS1299 frame.
@@ -378,7 +376,16 @@ RingbufHandle_t ads1299_get_ring_buffer(const ads1299_t *dev);
 void ads1299_parse_frame(const uint8_t *raw, int64_t timestamp,
                          ads1299_sample_t *out);
 
-
+/**
+ * @brief Update the ADS1299 output data rate in CONFIG1 and keep the handle in sync.
+ *
+ * @note The ADS1299 must be in SDATAC mode before calling this function.
+ *
+ * @param[in,out] dev  Device handle.
+ * @param[in]     rate Desired output data rate.
+ * @return ESP_OK on success, or an ESP-IDF error code.
+ */
+esp_err_t ads1299_set_sample_rate(ads1299_t *dev, ads1299_sample_rate_t rate);
 
 /**
  * @brief Set the Programmable Gain Amplifier (PGA) gain for a specific ADS1299 channel.
@@ -401,7 +408,8 @@ esp_err_t ads1299_set_channel_gain(ads1299_t *dev, uint8_t channel, ads1299_pga_
  * @brief Set the Programmable Gain Amplifier (PGA) gain for all ADS1299 channels.
  *
  * Useful for establishing a uniform baseline configuration during initialization.
- * * @param[in,out] dev  Device handle.
+ *
+ * @param[in,out] dev  Device handle.
  * @param[in]     gain Desired PGA gain setting for all channels.
  * @return ESP_OK on success, or the first SPI transaction error encountered.
  */
@@ -439,17 +447,44 @@ esp_err_t ads1299_set_loff_flip(ads1299_t *dev, uint8_t channel, bool flip);
  */
 uint32_t ads1299_sample_rate_to_hz(ads1299_sample_rate_t rate);
 
-
-
 /**
- * @brief Convert an ADS1299 raw count to microvolts
+ * @brief Convert an ADS1299 raw count to integer microvolts (truncated).
  *
- * @param[in] signed_count ADS1299 count from ads1299_sample_t
- * @param[in] vref_millivolts ADS1299 vref (usually 4.5V => 4500)
- * @param[in] gain ADS1299 gain (1, 2, 4, 6, 8, 12, 24)
- * @return The corresponding voltage in microvolts
+ * @note At PGA gain 24 and 4.5 V VREF, 1 LSB is ~22.35 nV, so integer
+ * microvolts truncates sub-microvolt precision. Prefer
+ * ads1299_count_to_nanovolts() or ads1299_count_to_microvolts_f() for
+ * full 24-bit resolution.
+ *
+ * @param[in] signed_count ADS1299 count from ads1299_sample_t.
+ * @param[in] vref_millivolts ADS1299 VREF in millivolts (usually 4500).
+ * @param[in] gain ADS1299 PGA gain enum.
+ * @return The corresponding voltage in microvolts.
  */
 int32_t ads1299_count_to_microvolts(int32_t signed_count, uint32_t vref_millivolts, ads1299_pga_gain_t gain);
+
+/**
+ * @brief Convert an ADS1299 raw count to nanovolts without sub-microvolt truncation.
+ *
+ * Uses exact datasheet scaling: 1 LSB = VREF / (Gain * 2^23).
+ *
+ * @param[in] signed_count ADS1299 count from ads1299_sample_t.
+ * @param[in] vref_millivolts ADS1299 VREF in millivolts (usually 4500).
+ * @param[in] gain ADS1299 PGA gain enum.
+ * @return The corresponding voltage in nanovolts.
+ */
+int64_t ads1299_count_to_nanovolts(int32_t signed_count, uint32_t vref_millivolts, ads1299_pga_gain_t gain);
+
+/**
+ * @brief Convert an ADS1299 raw count to floating-point microvolts.
+ *
+ * Uses exact datasheet scaling: 1 LSB = VREF / (Gain * 2^23).
+ *
+ * @param[in] signed_count ADS1299 count from ads1299_sample_t.
+ * @param[in] vref_millivolts ADS1299 VREF in millivolts (usually 4500).
+ * @param[in] gain ADS1299 PGA gain enum.
+ * @return The corresponding voltage in microvolts.
+ */
+double ads1299_count_to_microvolts_f(int32_t signed_count, uint32_t vref_millivolts, ads1299_pga_gain_t gain);
 
 #ifdef __cplusplus
 }

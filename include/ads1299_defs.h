@@ -16,7 +16,8 @@ extern "C" {
 #define ADS1299_CLK_FREQ 2048000UL
 
 /** Convert ADS1299 clock ticks to microseconds, rounded up. */
-#define ADS1299_TICKS_TO_US(ticks) (((ticks) * 1000000UL + (ADS1299_CLK_FREQ - 1)) / ADS1299_CLK_FREQ)
+#define ADS1299_TICKS_TO_US(ticks) \
+    ((uint32_t)(((uint64_t)(ticks) * 1000000ULL + (ADS1299_CLK_FREQ - 1ULL)) / ADS1299_CLK_FREQ))
 
 /** One ADS1299 clock period in microseconds. */
 #define ADS1299_T_CLK_US ADS1299_TICKS_TO_US(1)
@@ -49,6 +50,16 @@ extern "C" {
 #define ADS1299_BYTES_PER_CHANNEL 3
 /** Total ADS1299 frame size in bytes. */
 #define ADS1299_FRAME_SIZE (ADS1299_STATUS_BYTES + ADS1299_NUM_CHANNELS * ADS1299_BYTES_PER_CHANNEL)
+/** Total number of addressable registers in the ADS1299 register map (0x00..0x17). */
+#define ADS1299_NUM_REGISTERS 24
+/** Highest valid ADS1299 register address. */
+#define ADS1299_MAX_REG_ADDR 0x17
+
+/** Default SPI clock frequency in hertz. */
+#define ADS1299_DEFAULT_SPI_CLOCK_HZ (4 * 1000 * 1000)
+
+/** Default stack size in bytes for the continuous-acquisition handler task. */
+#define ADS1299_DEFAULT_TASK_STACK_SIZE 4096
 
 /**
  * @brief Default DMA chunk duration in milliseconds.
@@ -150,19 +161,25 @@ extern "C" {
 #define ADS1299_REG_LOFF_SENSN 0x10
 /** ADS1299 LOFF_FLIP register address (per-channel LOFF flip) */
 #define ADS1299_REG_LOFF_FLIP 0x11
-/** ADS1299 SRB1 config register address*/
+/** ADS1299 GPIO register address. */
+#define ADS1299_REG_GPIO 0x14
+/** ADS1299 SRB1 config register address. */
 #define ADS1299_REG_MISC1 0x15
+/** ADS1299 MISC2 register address. */
+#define ADS1299_REG_MISC2 0x16
 
 
 // Bitmaps
+#define ADS1299_CONFIG1_DR_MASK 0x07
+
 #define ADS1299_MISC1_SRB1_ON   0b00100000 // Turns on SRB1 routing
 #define ADS1299_MISC1_SRB1_OFF  0b00000000 // Turns off SRB1 routing (Default)
 
-#define ADS1299_CONFIG3_BIAS_ON 0b11101100
-#define ADS1299_CONFIG3_BIAS_OFF 0b01100000
+#define ADS1299_CONFIG3_BIAS_ON  0b11101100 /* PD_REFBUF=1, BIASREF_INT=1, PD_BIAS=1 */
+#define ADS1299_CONFIG3_BIAS_OFF 0b11100000 /* PD_REFBUF=1, BIASREF_INT=0, PD_BIAS=0 */
 /* Mask of bits in CONFIG3 controlled by the BIAS enable/disable helper
- * (bits that change between the ON and OFF macros). */
-#define ADS1299_CONFIG3_BIAS_MASK  ((uint8_t)(ADS1299_CONFIG3_BIAS_ON ^ ADS1299_CONFIG3_BIAS_OFF))
+ * (BIASREF_INT | PD_BIAS; leaves PD_REFBUF intact). */
+#define ADS1299_CONFIG3_BIAS_MASK  0x0C
 
 #define ADS1299_CONFIG4_LOFF_COMP_ON 0b00000010
 #define ADS1299_CONFIG4_LOFF_COMP_OFF 0b00000000
