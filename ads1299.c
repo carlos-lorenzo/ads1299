@@ -955,6 +955,11 @@ esp_err_t ads1299_self_test(ads1299_t *dev,
 
     ESP_RETURN_ON_ERROR(ads1299_lock(dev), TAG, "Mutex lock failed");
 
+    if (dev->dma_ctx != NULL || ads1299_get_rdatac(dev)) {
+        ads1299_unlock(dev);
+        return ESP_ERR_INVALID_STATE;
+    }
+
     esp_err_t err = ESP_OK;
     uint32_t rate_hz = ads1299_sample_rate_to_hz(dev->config.sample_rate);
     uint32_t settle_ms = (rate_hz > 0U) ? ((4000U / rate_hz) + 10U) : 25U;
@@ -1076,6 +1081,7 @@ static void ads1299_acq_task(void *arg)
     trans.rxlength = ADS1299_FRAME_SIZE * 8U;
     trans.tx_buffer = NULL;
     trans.rx_buffer = ctx->dma_buf;
+    uint32_t overflow_dropped = 0U;
 
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
@@ -1109,6 +1115,21 @@ static void ads1299_acq_task(void *arg)
             }
             continue;
         }
+
+        if (ctx->sample_count == 0U && ads1299_chunkring_free_slots(&ctx->ring) == 0U) {
+            portENTER_CRITICAL(&ctx->isr_lock);
+            ctx->dropped_count++;
+            portEXIT_CRITICAL(&ctx->isr_lock);
+            if (overflow_dropped == 0U) {
+                atomic_fetch_add_explicit(&ctx->overflow_count, 1ULL, memory_order_relaxed);
+            }
+            overflow_dropped++;
+            if (overflow_dropped >= ctx->ring.chunk_samples) {
+                overflow_dropped = 0U;
+            }
+            continue;
+        }
+        overflow_dropped = 0U;
 
         ads1299_sample_t *dst = ads1299_chunkring_write_ptr(&ctx->ring, ctx->sample_count);
         ads1299_parse_frame(ctx->dma_buf, timestamp_us, dst);
@@ -1243,11 +1264,12 @@ esp_err_t ads1299_start_continuous(ads1299_t *dev, const ads1299_continuous_conf
 
     uint32_t ms = cfg->chunk_duration_ms ? cfg->chunk_duration_ms : ADS1299_DEFAULT_CHUNK_MS;
     uint32_t rate_hz = ads1299_sample_rate_to_hz(dev->config.sample_rate);
-    uint32_t chunk_samples = (uint32_t)(((uint64_t)rate_hz * (uint64_t)ms) / 1000ULL);
-    if (chunk_samples == 0U) {
+    uint64_t chunk_samples_u64 = ((uint64_t)rate_hz * (uint64_t)ms) / 1000ULL;
+    if (chunk_samples_u64 == 0ULL || chunk_samples_u64 > UINT32_MAX) {
         err = ESP_ERR_INVALID_ARG;
         goto unlock_only;
     }
+    uint32_t chunk_samples = (uint32_t)chunk_samples_u64;
 
     uint32_t ring_chunks = cfg->ring_buffer_chunks ? cfg->ring_buffer_chunks : ADS1299_RING_BUF_SLOTS;
     if (ring_chunks < 2U) {

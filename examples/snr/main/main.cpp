@@ -2,9 +2,12 @@
 #include <bitset>
 #include <array>
 #include <cmath>
+#include <cstring>
 
 #include "esp_check.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/ringbuf.h"
 
 #include "ads1299.h"
 #include "ads1299_defs.h"
